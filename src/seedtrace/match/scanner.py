@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import math
+import os
 import time
 from typing import Callable, Sequence
 
@@ -240,6 +242,9 @@ class SeriesScanner:
         found: list[VerifiedHit] = []
         n_obs = int(target_y.shape[0])
 
+        pref_T = self.index.get_prefix_T(min(864, self.index.stream_length))
+        pref_pre_cols = int(pref_T.shape[0])
+
         for row_idx, anchor_stream, anchor_obs, _votes in candidates:
             diag = anchor_stream - anchor_obs
             key = (row_idx, diag)
@@ -247,14 +252,16 @@ class SeriesScanner:
                 continue
             seen_diags.add(key)
 
+            if min(n_obs, self.index.stream_length - diag) - max(0, -diag) < 6:
+                continue
+
             # Fast float32 pre-screen on the matched 4-point anchor itself (avoids adjacent outlier pollution)
             pre_left = max(0, -diag, anchor_obs)
             pre_right = min(n_obs, self.index.stream_length - diag, anchor_obs + 4)
-            if pre_right - pre_left >= 4:
+            s_end = pre_right + diag
+            if pre_right - pre_left >= 4 and s_end <= pref_pre_cols:
                 y_pre = target_y[pre_left:pre_right]
-                z_pre = self.index.streams[row_idx, pre_left + diag : pre_right + diag].astype(
-                    np.float64
-                )
+                z_pre = pref_T[pre_left + diag : s_end, row_idx].astype(np.float64)
                 sy = float(np.std(y_pre))
                 sz = float(np.std(z_pre))
                 if sy <= 1e-14 or sz <= 1e-14:
@@ -266,10 +273,22 @@ class SeriesScanner:
                     continue
 
             spec, seed = self.index.row_to_spec_seed(row_idx)
-            needed_len = max(self.index.stream_length, diag + n_obs + 4)
-            if needed_len <= 0:
+            needed_len = diag + n_obs + 4
+            if needed_len < 6:
                 continue
             z_full = generate_stream(spec, seed, needed_len)
+            if pre_right - pre_left >= 4 and s_end > pref_pre_cols:
+                y_pre = target_y[pre_left:pre_right]
+                z_pre = z_full[pre_left + diag : s_end]
+                sy = float(np.std(y_pre))
+                sz = float(np.std(z_pre))
+                if sy <= 1e-14 or sz <= 1e-14:
+                    continue
+                r_pre = abs(float(np.dot(y_pre - np.mean(y_pre), z_pre - np.mean(z_pre)))) / (
+                    (pre_right - pre_left) * sy * sz
+                )
+                if r_pre < 0.78:
+                    continue
 
             obs_start, obs_count = _grow_aligned_block(
                 target_y, z_full, anchor_obs, anchor_stream, quant_step
@@ -475,7 +494,7 @@ class SeriesScanner:
             found.append(hit)
 
         return found
-        self,
+
     def _correlation_scan_candidates(
         self,
         target_y: np.ndarray,
@@ -483,7 +502,7 @@ class SeriesScanner:
         min_abs_r: float = 0.86,
         max_candidates: int = 32,
     ) -> list[tuple[int, int, int, int]]:
-        """Vectorized BLAS correlation scan across common stream offsets for rounded sequences."""
+        """Single-SGEMM BLAS correlation scan across common stream offsets using O(1) prefix cumstats."""
         n_obs = int(target_y.shape[0])
         win = min(n_obs, 48, self.index.stream_length)
         if win < 6:
@@ -503,69 +522,137 @@ class SeriesScanner:
                 y_cols.append((y_centered / y_norm).astype(np.float32))
         if not y_cols:
             return []
-        y_mat = np.column_stack(y_cols)  # (win, K), each column has zero mean and unit L2 norm
+        y_mat = np.column_stack(y_cols)  # (win, K), zero-mean unit-L2 columns
+        k_anc = int(y_mat.shape[1])
 
-        # Test offsets 0..max_small_offset plus integer multiples of n_obs and win (multi-column / tail draws)
         offsets_to_check: list[int] = list(
             range(0, min(max_small_offset, self.index.stream_length - win + 1))
         )
+        seen_offs = set(offsets_to_check)
         for step_base in {n_obs, win, 50, 100}:
             for mult in range(1, 9):
                 off = mult * step_base
-                if off + win <= self.index.stream_length and off not in offsets_to_check:
+                if off + win <= self.index.stream_length and off not in seen_offs:
                     offsets_to_check.append(off)
+                    seen_offs.add(off)
 
-        # Lazy-cache contiguous zero-mean unit-norm row block at offset 0 for common window lengths
-        cache_dict: dict[int, tuple[np.ndarray, np.ndarray]] = getattr(
-            self.index, "_off0_unit_cache", {}
-        )
-        if not hasattr(self.index, "_off0_unit_cache"):
-            setattr(self.index, "_off0_unit_cache", cache_dict)
+        pref_T = self.index.get_prefix_T(864)
+        p_cols = int(pref_T.shape[0])
+        y_mat_T = np.ascontiguousarray(y_mat.T, dtype=np.float32)  # (K, win) C-contiguous
+
+        # Bounded 256-slot LRU cache of exact centered sum-of-squares `(off, win) -> ss_vec` (332 KB each)
+        ss_cache: dict[tuple[int, int], np.ndarray] = getattr(self.index, "_corr_ss_cache", {})
+        if not hasattr(self.index, "_corr_ss_cache"):
+            setattr(self.index, "_corr_ss_cache", ss_cache)
+
+        def _get_ss_vec(off: int) -> np.ndarray:
+            ck = (off, win)
+            ss_v = ss_cache.get(ck)
+            if ss_v is None:
+                blk = pref_T[off : off + win, :]
+                mu = np.mean(blk, axis=0)
+                ss_v = np.maximum(
+                    np.sum(blk * blk, axis=0) - np.float32(win) * (mu * mu),
+                    np.float32(0.0),
+                )
+                if len(ss_cache) >= 256:
+                    ss_cache.pop(next(iter(ss_cache)))
+                ss_cache[ck] = ss_v
+            return ss_v
+
+        dense_offs = [off for off in offsets_to_check if off < max_small_offset and off + win <= p_cols]
+        sparse_offs = [off for off in offsets_to_check if off >= max_small_offset and off + win <= p_cols]
+        far_offs = [off for off in offsets_to_check if off + win > p_cols]
 
         scored: list[tuple[float, int, int, int]] = []
-        streams = self.index.streams
-        prefix_buf = self.index.get_prefix_block(128)
-        prefix_cols = int(prefix_buf.shape[1])
-        loose_dot_thresh = float(min_abs_r * 0.12 * math.sqrt(win))
+        eff_min_r = max(
+            min_abs_r,
+            0.965 if win <= 7 else (0.915 if win <= 10 else min_abs_r),
+        )
+        r2_thresh = np.float32(eff_min_r * eff_min_r)
 
-        for off in offsets_to_check:
-            if off == 0:
-                if win not in cache_dict:
-                    blk0 = prefix_buf[:, :win] if win <= prefix_cols else np.asarray(streams[:, :win], dtype=np.float32)
-                    c0 = blk0 - np.mean(blk0, axis=1, keepdims=True)
-                    n0 = np.linalg.norm(c0, axis=1)
-                    valid0 = n0 > 1e-12
-                    unit0 = np.divide(
-                        c0,
-                        np.where(valid0, n0, 1.0)[:, None],
-                        dtype=np.float32,
-                    )
-                    cache_dict[win] = (np.ascontiguousarray(unit0), valid0)
-                unit0, valid0 = cache_dict[win]
-                corrs_mat = np.abs(unit0 @ y_mat)
-                hit_r, hit_k = np.nonzero(valid0[:, None] & (corrs_mat >= min_abs_r))
-                for r_idx, k_idx in zip(hit_r.tolist(), hit_k.tolist()):
-                    scored.append((float(corrs_mat[r_idx, k_idx]), r_idx, 0, valid_anchors[k_idx]))
-                continue
+        def _collect_exact_hits(dots_kr: np.ndarray, off: int) -> None:
+            ss_v = _get_ss_vec(off)
+            if k_anc == 1:
+                d0 = dots_kr[0]
+                hit_r = np.flatnonzero((ss_v > np.float32(1e-18)) & ((d0 * d0) >= r2_thresh * ss_v))
+                if hit_r.shape[0] == 0:
+                    return
+                corrs = np.abs(d0[hit_r]) / np.sqrt(ss_v[hit_r])
+                if hit_r.shape[0] > max_candidates:
+                    top_i = np.argpartition(corrs, -max_candidates)[-max_candidates:]
+                    hit_r = hit_r[top_i]
+                    corrs = corrs[top_i]
+                anc0 = valid_anchors[0]
+                for r_val, r_idx in zip(corrs.tolist(), hit_r.tolist()):
+                    scored.append((float(r_val), int(r_idx), off, anc0))
+            else:
+                hit_k, hit_r = np.nonzero(
+                    (ss_v[None, :] > np.float32(1e-18))
+                    & ((dots_kr * dots_kr) >= r2_thresh * ss_v[None, :])
+                )
+                if hit_r.shape[0] == 0:
+                    return
+                corrs = np.abs(dots_kr[hit_k, hit_r]) / np.sqrt(ss_v[hit_r])
+                if hit_r.shape[0] > max_candidates:
+                    top_i = np.argpartition(corrs, -max_candidates)[-max_candidates:]
+                    hit_k = hit_k[top_i]
+                    hit_r = hit_r[top_i]
+                    corrs = corrs[top_i]
+                for r_val, k_idx, r_idx in zip(corrs.tolist(), hit_k.tolist(), hit_r.tolist()):
+                    scored.append((float(r_val), int(r_idx), off, valid_anchors[k_idx]))
 
-            # Read from contiguous 128-draw RAM cache when possible instead of striding 1.36GB mmap
-            block = prefix_buf[:, off : off + win] if (off + win <= prefix_cols) else streams[:, off : off + win]
-            dots = np.abs(block @ y_mat)
-            cand_rows = np.flatnonzero(np.max(dots, axis=1) >= loose_dot_thresh)
-            if cand_rows.shape[0] == 0:
-                continue
-            sub_blk = np.asarray(block[cand_rows], dtype=np.float32)
-            sub_cent = sub_blk - np.mean(sub_blk, axis=1, keepdims=True)
-            sub_norms = np.linalg.norm(sub_cent, axis=1)
-            good_mask = sub_norms > 1e-12
-            if not np.any(good_mask):
-                continue
-            safe_n = np.where(good_mask, sub_norms, 1.0)[:, None]
-            sub_corrs = dots[cand_rows] / safe_n
-            hit_local, hit_k = np.nonzero(good_mask[:, None] & (sub_corrs >= min_abs_r))
-            for loc_i, k_idx in zip(hit_local.tolist(), hit_k.tolist()):
-                r_idx = int(cand_rows[loc_i])
-                scored.append((float(sub_corrs[loc_i, k_idx]), r_idx, off, valid_anchors[k_idx]))
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            # 1. Single zero-copy SGEMM over dense 0..31 prefix slab (~26 MB contiguous)
+            if dense_offs:
+                max_d_end = max(off + win for off in dense_offs)
+                n_d = len(dense_offs)
+                y_dense_T = np.zeros((n_d * k_anc, max_d_end), dtype=np.float32)
+                for m_i, off in enumerate(dense_offs):
+                    y_dense_T[m_i * k_anc : (m_i + 1) * k_anc, off : off + win] = y_mat_T
+                dots_dense = (y_dense_T @ pref_T[:max_d_end, :]).reshape(
+                    n_d, k_anc, self.index.num_rows
+                )
+                for m_i, off in enumerate(dense_offs):
+                    _collect_exact_hits(dots_dense[m_i], off)
+
+            # 2. Zero-copy contiguous SGEMM per sparse landmark offset (each slice is C-contiguous 15 MB)
+            for off in sparse_offs:
+                blk_sp_T = pref_T[off : off + win, :]
+                _collect_exact_hits(y_mat_T @ blk_sp_T, off)
+
+            # 3. Rare far-offset fallback (only when n_obs > 102, legacy full streams exist, and prefix had no >=0.92 match)
+            if (
+                far_offs
+                and getattr(self.index, "_legacy_streams_mm", None) is not None
+                and (not scored or max(s[0] for s in scored) < 0.92)
+            ):
+                streams = self.index.streams
+                loose_far = float(min_abs_r * 0.12 * math.sqrt(win))
+                for off in far_offs[:4]:
+                    block = streams[:, off : off + win]
+                    dots = np.abs(block @ y_mat)
+                    cand_rows = np.flatnonzero(np.max(dots, axis=1) >= loose_far)
+                    if cand_rows.shape[0] == 0:
+                        continue
+                    sub_blk = np.asarray(block[cand_rows], dtype=np.float32)
+                    sub_cent = sub_blk - np.mean(sub_blk, axis=1, keepdims=True)
+                    sub_norms = np.linalg.norm(sub_cent, axis=1)
+                    good_mask = sub_norms > 1e-12
+                    if not np.any(good_mask):
+                        continue
+                    safe_n = np.where(good_mask, sub_norms, 1.0)[:, None]
+                    sub_corrs = dots[cand_rows] / safe_n
+                    hit_local, hit_k = np.nonzero(good_mask[:, None] & (sub_corrs >= min_abs_r))
+                    for loc_i, k_idx in zip(hit_local.tolist(), hit_k.tolist()):
+                        scored.append(
+                            (
+                                float(sub_corrs[loc_i, k_idx]),
+                                int(cand_rows[loc_i]),
+                                off,
+                                valid_anchors[k_idx],
+                            )
+                        )
 
         scored.sort(key=lambda item: -item[0])
         return [(r_idx, off, anchor_obs, 1) for _score, r_idx, off, anchor_obs in scored[:max_candidates]]
@@ -608,9 +695,11 @@ class SeriesScanner:
             seen_diags.add((row_idx, diag))
 
             d2_left = max(0, -diag)
+            if min(m_d2, stream_len - diag) - d2_left < 30:
+                continue
             spec, seed = self.index.row_to_spec_seed(row_idx)
-            needed_len = max(stream_len, diag + m_d2 + 4)
-            if needed_len <= 4:
+            needed_len = diag + m_d2 + 4
+            if needed_len <= 32:
                 continue
             z_full = generate_stream(spec, seed, needed_len)
             d2z_full = np.diff(z_full, n=2)
@@ -738,29 +827,59 @@ class SeriesScanner:
                 candidate_offsets.append(n)
 
             raw_hits: list[tuple[float, int, int, bool]] = []
-            prefix_buf = self.index.get_prefix_block(128)
-            p_cols = int(prefix_buf.shape[1])
+            pref_T = self.index.get_prefix_T(864)
+            p_cols = int(pref_T.shape[0])
+            y_pair = np.column_stack([y_unit, y_unit_rev])  # (m, 2) C-contiguous
+
+            # Bounded 6-slot LRU cache of C-contiguous row-sorted unit blocks `(off, m) -> (unit_sorted, valid_mask)`
+            sorted_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = getattr(
+                self.index, "_sorted_unit_cache", {}
+            )
+            if not hasattr(self.index, "_sorted_unit_cache"):
+                setattr(self.index, "_sorted_unit_cache", sorted_cache)
+
             for off in candidate_offsets:
-                src_slice = (
-                    prefix_buf[:, off : off + m]
-                    if (off + m <= p_cols)
-                    else self.index.streams[:, off : off + m]
-                )
-                block = np.sort(src_slice, axis=1)
-                centered = block - np.mean(block, axis=1, keepdims=True)
-                norms = np.linalg.norm(centered, axis=1)
-                safe_norms = np.where(norms > 1e-12, norms, 1.0)
+                cache_key = (off, m)
+                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                    if m <= 128 and cache_key in sorted_cache:
+                        unit_blk, valid_m = sorted_cache[cache_key]
+                        corrs_2 = unit_blk @ y_pair
+                        best_pos = np.flatnonzero(valid_m & (corrs_2[:, 0] >= 0.996))
+                        for r_idx in best_pos.tolist():
+                            raw_hits.append((float(corrs_2[r_idx, 0]), r_idx, off, False))
+                        best_neg = np.flatnonzero(valid_m & (np.abs(corrs_2[:, 1]) >= 0.996))
+                        for r_idx in best_neg.tolist():
+                            raw_hits.append((float(abs(corrs_2[r_idx, 1])), r_idx, off, True))
+                        continue
 
-                corr_pos = (centered @ y_unit) / safe_norms
-                corr_neg = (centered @ y_unit_rev) / safe_norms
+                    if off + m <= p_cols:
+                        # Transpose contiguous (m, num_rows) slice into C-contiguous (num_rows, m) before row-sorting
+                        src_c = np.ascontiguousarray(pref_T[off : off + m, :].T, dtype=np.float32)
+                    else:
+                        src_c = np.ascontiguousarray(self.index.streams[:, off : off + m], dtype=np.float32)
 
-                best_pos = np.flatnonzero((norms > 1e-12) & (corr_pos >= 0.996))
-                for r_idx in best_pos:
-                    raw_hits.append((float(corr_pos[r_idx]), int(r_idx), off, False))
+                    block = np.sort(src_c, axis=1)
+                    centered = block - np.mean(block, axis=1, keepdims=True)
+                    norms = np.linalg.norm(centered, axis=1)
+                    valid_m = norms > np.float32(1e-12)
+                    safe_norms = np.where(valid_m, norms, np.float32(1.0))[:, None]
 
-                best_neg = np.flatnonzero((norms > 1e-12) & (np.abs(corr_neg) >= 0.996))
-                for r_idx in best_neg:
-                    raw_hits.append((float(abs(corr_neg[r_idx])), int(r_idx), off, True))
+                    if m <= 128:
+                        unit_blk = np.ascontiguousarray(centered / safe_norms, dtype=np.float32)
+                        if len(sorted_cache) >= 6:
+                            sorted_cache.pop(next(iter(sorted_cache)))
+                        sorted_cache[cache_key] = (unit_blk, valid_m)
+                        corrs_2 = unit_blk @ y_pair
+                    else:
+                        corrs_2 = (centered @ y_pair) / safe_norms
+
+                best_pos = np.flatnonzero(valid_m & (corrs_2[:, 0] >= 0.996))
+                for r_idx in best_pos.tolist():
+                    raw_hits.append((float(corrs_2[r_idx, 0]), r_idx, off, False))
+
+                best_neg = np.flatnonzero(valid_m & (np.abs(corrs_2[:, 1]) >= 0.996))
+                for r_idx in best_neg.tolist():
+                    raw_hits.append((float(abs(corrs_2[r_idx, 1])), r_idx, off, True))
 
             raw_hits.sort(key=lambda item: -item[0])
             seen: set[tuple[int, int]] = set()
@@ -915,8 +1034,12 @@ class SeriesScanner:
                 best_bits = max((h.net_bits for h in candidates_found), default=-1e9)
 
             # Pass 2: Vectorized correlation scan for heavily rounded (0-2 decimals) or short columns / tails
+            has_exact_full_hit = best_bits >= self.min_net_bits and any(
+                h.obs_count == y.shape[0] and abs(h.pearson_r) >= 0.9999 for h in candidates_found
+            )
             if (
                 self.enable_rounded_pass
+                and not has_exact_full_hit
                 and best_bits < max(25.0, self.min_net_bits + 10.0)
                 and ((dec_places is not None and dec_places <= 2) or y.shape[0] <= 36)
             ):
@@ -961,6 +1084,7 @@ class SeriesScanner:
                         resid,
                         radius=max(2, self.neighborhood_radius),
                         max_candidates=32,
+                        max_windows=192,
                     )
                     if self.enable_rounded_pass and (
                         (dec_places is not None and dec_places <= 2) or y.shape[0] <= 48
@@ -1024,6 +1148,7 @@ class SeriesScanner:
         files_scanned: int,
         series_list: Sequence[ExtractedSeries],
         auto_threshold: bool = True,
+        workers: int = 1,
         progress_callback: Callable[[int, int, str, int], None] | None = None,
     ) -> TargetScanResult:
         """Scan a collection of extracted series, fuse 2D sibling hits, and filter by threshold."""
@@ -1038,17 +1163,65 @@ class SeriesScanner:
         # so FWER across the entire batch stays <= 2^(-effective_threshold).
         corpus_mult = max(1, usable_count) if auto_threshold else 1
 
+        eff_workers = (
+            max(1, os.cpu_count() or 1)
+            if (workers is not None and workers <= 0)
+            else max(1, int(workers or 1))
+        )
+
         all_found: list[VerifiedHit] = []
         total_s = len(series_list)
         hits_above_so_far = 0
-        for s_idx, s in enumerate(series_list, 1):
-            if progress_callback is not None:
-                progress_callback(s_idx, total_s, s.locator, hits_above_so_far)
-            s_hits = self.scan_series(s, corpus_series_count=corpus_mult)
-            for h in s_hits:
-                if h.net_bits >= effective_threshold:
-                    hits_above_so_far += 1
-            all_found.extend(s_hits)
+
+        if eff_workers <= 1 or usable_count < 8 or total_s < 8:
+            for s_idx, s in enumerate(series_list, 1):
+                if progress_callback is not None:
+                    progress_callback(s_idx, total_s, s.locator, hits_above_so_far)
+                s_hits = self.scan_series(s, corpus_series_count=corpus_mult)
+                for h in s_hits:
+                    if h.net_bits >= effective_threshold:
+                        hits_above_so_far += 1
+                all_found.extend(s_hits)
+        else:
+            # Ensure lazy v1 caches (if any) exist on disk so read-only worker mmaps attach immediately
+            self.index.get_prefix_T()
+            if self.enable_trend_pass:
+                self.index._ensure_diff2_index()
+
+            target_chunks = eff_workers * 6
+            chunk_sz = max(1, min(6, (total_s + target_chunks - 1) // target_chunks))
+            chunks: list[tuple[int, list[ExtractedSeries], int]] = []
+            for c_i, start_i in enumerate(range(0, total_s, chunk_sz)):
+                chunks.append((c_i, list(series_list[start_i : start_i + chunk_sz]), corpus_mult))
+
+            ordered_hits: list[list[VerifiedHit]] = [[] for _ in range(len(chunks))]
+            done_series = 0
+            init_args = (
+                str(self.index.index_dir),
+                self.min_net_bits,
+                self.enable_rounded_pass,
+                self.enable_trend_pass,
+                self.enable_order_free_pass,
+                self.neighborhood_radius,
+            )
+            with ProcessPoolExecutor(
+                max_workers=min(eff_workers, len(chunks)),
+                initializer=_init_series_scan_worker,
+                initargs=init_args,
+            ) as pool:
+                fut_map = {pool.submit(_scan_series_chunk_worker, ch): ch for ch in chunks}
+                for fut in as_completed(fut_map):
+                    c_i, c_hits, last_loc, c_len = fut.result()
+                    ordered_hits[c_i] = c_hits
+                    done_series += c_len
+                    for h in c_hits:
+                        if h.net_bits >= effective_threshold:
+                            hits_above_so_far += 1
+                    if progress_callback is not None:
+                        progress_callback(done_series, total_s, last_loc, hits_above_so_far)
+
+            for c_hits in ordered_hits:
+                all_found.extend(c_hits)
 
         _annotate_2d_sibling_hits(all_found, series_list)
 
@@ -1127,3 +1300,39 @@ def _annotate_2d_sibling_hits(
             for i, hi in enumerate(items):
                 partners = [hj.locator for j, hj in enumerate(items) if j != i]
                 hi.paired_2d_partner = "; ".join(partners[:2])
+
+
+_WORKER_SCANNER: SeriesScanner | None = None
+
+
+def _init_series_scan_worker(
+    index_dir_str: str,
+    min_net_bits: float,
+    enable_rounded_pass: bool,
+    enable_trend_pass: bool,
+    enable_order_free_pass: bool,
+    neighborhood_radius: int,
+) -> None:
+    """Attach worker process to OS-shared read-only mmap FingerprintIndex (zero RAM copy)."""
+    global _WORKER_SCANNER
+    idx = FingerprintIndex(index_dir_str)
+    _WORKER_SCANNER = SeriesScanner(
+        index=idx,
+        min_net_bits=min_net_bits,
+        enable_rounded_pass=enable_rounded_pass,
+        enable_trend_pass=enable_trend_pass,
+        enable_order_free_pass=enable_order_free_pass,
+        neighborhood_radius=neighborhood_radius,
+    )
+
+
+def _scan_series_chunk_worker(
+    task: tuple[int, list[ExtractedSeries], int]
+) -> tuple[int, list[VerifiedHit], str, int]:
+    chunk_idx, chunk_series, corpus_mult = task
+    assert _WORKER_SCANNER is not None
+    found: list[VerifiedHit] = []
+    for s in chunk_series:
+        found.extend(_WORKER_SCANNER.scan_series(s, corpus_series_count=corpus_mult))
+    last_loc = chunk_series[-1].locator if chunk_series else ""
+    return chunk_idx, found, last_loc, len(chunk_series)

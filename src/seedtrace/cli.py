@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from seedtrace.demo import generate_demo_suite
-from seedtrace.extractors.dispatcher import extract_from_target
+from seedtrace.extractors.dispatcher import extract_from_targets
 from seedtrace.index.store import (
     PRESET_CONFIGS,
     FingerprintIndex,
@@ -232,6 +232,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
         stream_length=args.stream_len,
         engines=engines,
         include_interleaved=not args.no_interleaved,
+        workers=getattr(args, "workers", 0),
         progress_callback=lambda cur, tot, label: update_prog(
             f"[{cur}/{tot}] Indexing {label} ({args.preset} preset)..."
         ),
@@ -283,15 +284,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             return 2
 
     index = FingerprintIndex(idx_dir)
-    files_scanned = 0
-    series_list: list[ExtractedSeries] = []
-    resolved_targets: list[str] = []
-    for raw_t in args.targets:
-        resolved_targets.append(str(Path(raw_t).expanduser().resolve()))
-        update_prog(f"Extracting numeric sequences from {Path(raw_t).name}...")
-        fc, sub_s = extract_from_target(raw_t)
-        files_scanned += fc
-        series_list.extend(sub_s)
+    resolved_targets = [str(Path(raw_t).expanduser().resolve()) for raw_t in args.targets]
+    scan_workers = getattr(args, "workers", 1)
+    files_scanned, series_list = extract_from_targets(
+        args.targets,
+        workers=scan_workers,
+        progress_callback=lambda cur, tot, name: update_prog(
+            f"[{cur}/{tot}] Extracting numeric sequences from {name}..."
+        ),
+    )
     clear_prog()
 
     target_label = (
@@ -313,6 +314,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         files_scanned=files_scanned,
         series_list=series_list,
         auto_threshold=not args.no_auto_threshold,
+        workers=scan_workers,
         progress_callback=lambda cur, tot, loc, h_cnt: update_prog(
             f"[{cur}/{tot}] Scanning {loc[:48]} ({h_cnt} hit(s))..."
         ),
@@ -471,6 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--stream-len", type=int, default=None, help="Draws per stream row (16..16384).")
     p_idx.add_argument("--engines", default=None, help=f"Comma-separated subset of engines ({','.join(ALL_ENGINES)}).")
     p_idx.add_argument("--no-interleaved", action="store_true", help="Skip even/odd interleaved 2D sub-streams.")
+    p_idx.add_argument("-w", "--workers", type=int, default=0, help="Worker processes for parallel index build (0 = auto multi-core).")
     p_idx.add_argument("--info", action="store_true", help="Print metadata of an existing index without rebuilding.")
     p_idx.add_argument("-q", "--quiet", action="store_true", help="Suppress interactive progress output.")
     p_idx.set_defaults(func=_cmd_index)
@@ -490,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--no-trend", action="store_true", help="Disable trend and smooth-curve residual scan.")
     p_scan.add_argument("--no-order-free", action="store_true", help="Disable order-free sorted quantile scan.")
     p_scan.add_argument("--show-subthreshold", action="store_true", help="Also list sub-threshold candidates.")
+    p_scan.add_argument("-w", "--workers", type=int, default=1, help="Worker processes for parallel extraction and shared-mmap scanning (0 = all CPU cores, default: 1).")
     p_scan.add_argument("--out-dir", default=None, help="Write full audit bundle (report.md, report.json, hits.csv, replays/) to directory.")
     p_scan.add_argument("--out-json", default=None, help="Write full scan report to JSON file.")
     p_scan.add_argument("--out-csv", default=None, help="Write summary table of hits to CSV file.")

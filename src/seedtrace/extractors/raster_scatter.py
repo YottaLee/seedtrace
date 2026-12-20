@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import io
 import math
 from pathlib import Path
@@ -68,31 +69,33 @@ def _filter_text_like_components(mask: np.ndarray, img_h: int, img_w: int) -> np
         if 5 <= bh <= max(36, int(0.045 * img_h)) and 2 <= bw <= max(32, int(0.04 * img_w)):
             char_candidates.append((cid, y0, y1, x0, x1))
 
-    # Detect horizontal text baselines: >= 4 character-sized glyphs sharing top/bottom baseline & tight x-gap
+    # Detect horizontal text baselines in O(N log N) via binary search over baseline-sorted glyphs
     if len(char_candidates) >= 4:
         char_candidates.sort(key=lambda t: (t[2], t[3]))  # sort by baseline y1, then x0
+        y1_keys = [t[2] for t in char_candidates]
         n_c = len(char_candidates)
         visited = [False] * n_c
         for i in range(n_c):
             if visited[i]:
                 continue
-            cid_i, y0_i, y1_i, x0_i, x1_i = char_candidates[i]
+            _, y0_i, y1_i, _, _ = char_candidates[i]
             h_i = y1_i - y0_i
-            line_group = [i]
-            last_x1 = x1_i
-            # Scan nearby baseline candidates
+            lo = bisect_left(y1_keys, y1_i - 3)
+            hi = bisect_right(y1_keys, y1_i + 3)
             same_band = [
                 j
-                for j in range(n_c)
-                if abs(char_candidates[j][2] - y1_i) <= 3
-                and abs((char_candidates[j][2] - char_candidates[j][1]) - h_i) <= 5
+                for j in range(lo, hi)
+                if abs((char_candidates[j][2] - char_candidates[j][1]) - h_i) <= 5
             ]
+            if len(same_band) < 4:
+                continue
             same_band.sort(key=lambda j: char_candidates[j][3])
             run: list[int] = []
             prev_right = -9999
+            max_xgap = max(14, int(1.3 * h_i))
             for j in same_band:
                 _, _, _, lx0, lx1 = char_candidates[j]
-                if not run or (0 <= lx0 - prev_right <= max(14, int(1.3 * h_i))):
+                if not run or (0 <= lx0 - prev_right <= max_xgap):
                     run.append(j)
                     prev_right = max(prev_right, lx1)
                 else:
@@ -106,7 +109,6 @@ def _filter_text_like_components(mask: np.ndarray, img_h: int, img_w: int) -> np
                 for r_idx in run:
                     visited[r_idx] = True
                     drop_ids.add(char_candidates[r_idx][0])
-            _ = line_group, last_x1, cid_i
 
     if not drop_ids:
         return mask
@@ -136,14 +138,25 @@ def _extract_layer_peaks(
         return []
     slices = find_objects(labeled)
     diams: list[float] = []
+    min_y, min_x = img_h, img_w
+    max_y, max_x = 0, 0
     for sl in slices:
         if sl is None:
             continue
-        bh = sl[0].stop - sl[0].start
-        bw = sl[1].stop - sl[1].start
+        sy, sx = sl
+        if sy.start < min_y:
+            min_y = sy.start
+        if sy.stop > max_y:
+            max_y = sy.stop
+        if sx.start < min_x:
+            min_x = sx.start
+        if sx.stop > max_x:
+            max_x = sx.stop
+        bh = sy.stop - sy.start
+        bw = sx.stop - sx.start
         if 2 <= bh <= 80 and 2 <= bw <= 80:
             diams.append(0.5 * (bh + bw))
-    if not diams:
+    if not diams or max_y <= min_y or max_x <= min_x:
         return []
 
     # Use 35th percentile of component sizes to capture isolated single-marker scale rather than merged clusters
@@ -151,10 +164,18 @@ def _extract_layer_peaks(
     sigma = max(1.1, min(4.5, 0.20 * single_diam))
     nms_size = max(5, min(15, int(round(0.45 * single_diam)) | 1))
 
-    field = np.where(cleaned_mask, intensity, 0.0).astype(np.float32)
+    pad = max(8, int(math.ceil(sigma * 3.0)) + 2)
+    cy0 = max(0, min_y - pad)
+    cy1 = min(img_h, max_y + pad)
+    cx0 = max(0, min_x - pad)
+    cx1 = min(img_w, max_x + pad)
+    sub_mask = cleaned_mask[cy0:cy1, cx0:cx1]
+    sub_int = intensity[cy0:cy1, cx0:cx1]
+
+    field = np.where(sub_mask, sub_int, np.float32(0.0))
     smooth = gaussian_filter(field, sigma=sigma)
 
-    positive_vals = smooth[cleaned_mask]
+    positive_vals = smooth[sub_mask]
     if positive_vals.size == 0:
         return []
     peak_thresh = max(float(np.percentile(positive_vals, 25)) * 0.55, float(np.max(positive_vals)) * 0.10)
@@ -165,14 +186,15 @@ def _extract_layer_peaks(
         return []
 
     # Sub-pixel intensity-weighted centroid refinement in a local window around each peak
+    sub_h, sub_w = smooth.shape
     rad = max(2, min(6, int(round(sigma * 1.4))))
     coords: list[tuple[float, float]] = []
     grid_offsets = np.arange(-rad, rad + 1, dtype=np.float64)
     gy_off, gx_off = np.meshgrid(grid_offsets, grid_offsets, indexing="ij")
 
     for py, px in zip(py_arr.tolist(), px_arr.tolist()):
-        if py - rad < 0 or py + rad + 1 > img_h or px - rad < 0 or px + rad + 1 > img_w:
-            coords.append((float(px), float(py)))
+        if py - rad < 0 or py + rad + 1 > sub_h or px - rad < 0 or px + rad + 1 > sub_w:
+            coords.append((float(cx0 + px), float(cy0 + py)))
             continue
         patch = smooth[py - rad : py + rad + 1, px - rad : px + rad + 1].astype(np.float64)
         p_min = float(np.min(patch))
@@ -181,9 +203,9 @@ def _extract_layer_peaks(
         if w_sum > 1e-9:
             dy = float(np.sum(weights * gy_off)) / w_sum
             dx = float(np.sum(weights * gx_off)) / w_sum
-            coords.append((px + dx, py + dy))
+            coords.append((cx0 + px + dx, cy0 + py + dy))
         else:
-            coords.append((float(px), float(py)))
+            coords.append((float(cx0 + px), float(cy0 + py)))
 
     return coords
 
@@ -197,24 +219,74 @@ def _to_opaque_rgb(pil_img: Image.Image) -> Image.Image:
     return pil_img.convert("RGB")
 
 
+def _measure_light_canvas_purity(arr_rgb: np.ndarray) -> float:
+    """Fast (<0.2ms) strided check for uniform light/neutral canvas background fraction.
+
+    Scientific scatter plots sit on a uniform white, off-white, or light-gray (e.g. ggplot2/seaborn)
+    canvas covering >=45% of the panel, whereas photographs, SEM/microscopy images, and continuous
+    2D heatmaps lack a dominant light neutral canvas.
+    """
+    h, w, _ = arr_rgb.shape
+    step = max(1, min(h, w) // 160)
+    sub = arr_rgb[::step, ::step, :]
+    if sub.dtype != np.uint8:
+        sub_i16 = np.clip(sub, 0, 255).astype(np.int16)
+    else:
+        sub_i16 = sub.astype(np.int16)
+
+    c_max = np.max(sub_i16, axis=2)
+    c_min = np.min(sub_i16, axis=2)
+    light_neutral_frac = float(np.mean((c_min >= 180) & ((c_max - c_min) <= 28)))
+
+    q = (
+        ((sub_i16[:, :, 0] >> 4) << 8)
+        | ((sub_i16[:, :, 1] >> 4) << 4)
+        | (sub_i16[:, :, 2] >> 4)
+    )
+    cnts = np.bincount(q.ravel(), minlength=4096)
+    top_bin = int(np.argmax(cnts))
+    med_bg = np.median(sub_i16[q == top_bin], axis=0).astype(np.int16)
+    if int(np.min(med_bg)) >= 165 and int(np.max(med_bg) - np.min(med_bg)) <= 34:
+        dom_light_frac = float(
+            np.mean(np.max(np.abs(sub_i16 - med_bg[None, None, :]), axis=2) <= 24)
+        )
+    else:
+        dom_light_frac = 0.0
+
+    return max(light_neutral_frac, dom_light_frac)
+
+
 def _detect_closed_subplot_boxes(arr_rgb: np.ndarray) -> list[tuple[int, int, int, int]]:
     """Detect interior `[y0, y1, x0, x1]` boxes of both 4-sided frames and 2-sided L-shaped open subplot axes."""
-    img_h, img_w, _ = arr_rgb.shape
-    if img_h < 350 or img_w < 350:
+    full_h, full_w, _ = arr_rgb.shape
+    if full_h < 350 or full_w < 350:
         return []
 
-    c_max = np.max(arr_rgb, axis=2)
-    c_min = np.min(arr_rgb, axis=2)
-    dark_achrom = ((c_max - c_min) < 35.0) & (c_max < 175.0)
-    min_spine = max(95, int(round(0.055 * min(img_h, img_w))))
+    # Run morphological spine opening at 1/2 scale on large figures (4x fewer pixels, identical spine topology)
+    ds = 2 if min(full_h, full_w) >= 700 else 1
+    work = arr_rgb[::ds, ::ds, :] if ds > 1 else arr_rgb
+    img_h, img_w, _ = work.shape
+
+    c_max = np.max(work, axis=2)
+    c_min = np.min(work, axis=2)
+    dark_achrom = ((c_max - c_min) < 35) & (c_max < 175)
+    min_spine = max(95 // ds, int(round(0.055 * min(img_h, img_w))))
     horiz = binary_opening(dark_achrom, structure=np.ones((1, min_spine), dtype=bool))
     vert = binary_opening(dark_achrom, structure=np.ones((min_spine, 1), dtype=bool))
 
     # Every 2-sided L-axis AND 4-sided frame has a bottom-left origin where a Y-spine goes UP and an X-spine goes RIGHT
-    intersections = binary_dilation(horiz, iterations=3) & binary_dilation(vert, iterations=3)
+    intersections = binary_dilation(horiz, iterations=max(2, 3 // ds)) & binary_dilation(
+        vert, iterations=max(2, 3 // ds)
+    )
     inter_lbl, n_inter = label(intersections)
     if n_inter == 0:
         return []
+
+    min_box_side = 110 // ds
+    min_box_area = 20000 // (ds * ds)
+    max_gap = max(3, 6 // ds)
+    band_pad = max(2, 4 // ds)
+    inset = 3 * ds
 
     raw_boxes: list[tuple[int, int, int, int]] = []
     for sl in find_objects(inter_lbl):
@@ -224,7 +296,10 @@ def _detect_closed_subplot_boxes(arr_rgb: np.ndarray) -> list[tuple[int, int, in
         xc = (sl[1].start + sl[1].stop) // 2
 
         # Trace upward along vertical spine from yc
-        col_band = np.any(vert[: min(img_h, yc + 4), max(0, xc - 4) : min(img_w, xc + 5)], axis=1)
+        col_band = np.any(
+            vert[: min(img_h, yc + band_pad), max(0, xc - band_pad) : min(img_w, xc + band_pad + 1)],
+            axis=1,
+        )
         y_top = yc
         gap = 0
         for y in range(yc, -1, -1):
@@ -233,11 +308,14 @@ def _detect_closed_subplot_boxes(arr_rgb: np.ndarray) -> list[tuple[int, int, in
                 gap = 0
             else:
                 gap += 1
-                if gap > 6:
+                if gap > max_gap:
                     break
 
         # Trace rightward along horizontal spine from xc
-        row_band = np.any(horiz[max(0, yc - 4) : min(img_h, yc + 5), max(0, xc - 3) :], axis=0)
+        row_band = np.any(
+            horiz[max(0, yc - band_pad) : min(img_h, yc + band_pad + 1), max(0, xc - band_pad) :],
+            axis=0,
+        )
         x_off = 0
         gap = 0
         for dx in range(row_band.shape[0]):
@@ -246,19 +324,24 @@ def _detect_closed_subplot_boxes(arr_rgb: np.ndarray) -> list[tuple[int, int, in
                 gap = 0
             else:
                 gap += 1
-                if gap > 6:
+                if gap > max_gap:
                     break
-        x_right = max(0, xc - 3) + x_off
+        x_right = max(0, xc - band_pad) + x_off
 
         bh = yc - y_top
         bw = x_right - xc
         if (
-            bh >= 110
-            and bw >= 110
-            and (bh * bw) >= 20000
+            bh >= min_box_side
+            and bw >= min_box_side
+            and (bh * bw) >= min_box_area
             and not (bh > 0.92 * img_h and bw > 0.92 * img_w)
         ):
-            raw_boxes.append((y_top + 3, yc - 3, xc + 3, x_right - 3))
+            y0_f = min(full_h, y_top * ds + inset)
+            y1_f = min(full_h, yc * ds - inset)
+            x0_f = min(full_w, xc * ds + inset)
+            x1_f = min(full_w, x_right * ds - inset)
+            if y1_f - y0_f >= 90 and x1_f - x0_f >= 90:
+                raw_boxes.append((y0_f, y1_f, x0_f, x1_f))
 
     # Deduplicate overlapping boxes (IoU > 0.5)
     raw_boxes.sort(key=lambda b: -((b[1] - b[0]) * (b[3] - b[2])))
@@ -283,15 +366,20 @@ def _detect_closed_subplot_boxes(arr_rgb: np.ndarray) -> list[tuple[int, int, in
 
 
 def _extract_single_region(
-    arr: np.ndarray,
+    arr_in: np.ndarray,
     source_path: str,
     image_label: str,
     min_points: int = 14,
 ) -> list[ExtractedSeries]:
-    img_h, img_w, _ = arr.shape
+    img_h, img_w, _ = arr_in.shape
     if img_h < 60 or img_w < 60:
         return []
 
+    # Fast 0.15ms canvas background purity reject before allocating float32 or running morphology
+    if _measure_light_canvas_purity(arr_in) < 0.46:
+        return []
+
+    arr = arr_in.astype(np.float32, copy=False)
     border_pixels = np.concatenate(
         [
             arr[:3, :, :].reshape(-1, 3),
@@ -302,17 +390,17 @@ def _extract_single_region(
         axis=0,
     )
     bg = np.median(border_pixels, axis=0)
-    # Default to white background if crop border sits on dark photograph content
+    # Default to white background if crop border sits on dark axis spine or frame line
     if float(np.mean(bg)) < 160.0:
-        p85_rgb = np.percentile(arr.reshape(-1, 3), 85, axis=0)
+        step_p = max(1, min(img_h, img_w) // 160)
+        p85_rgb = np.percentile(arr[::step_p, ::step_p, :].reshape(-1, 3), 85, axis=0)
         if float(np.mean(p85_rgb)) > 210.0:
             bg = p85_rgb
         else:
-            # Dark photograph / SEM / electroluminescence panel -> not a white-canvas scatter plot
             return []
 
     diff = arr - bg[None, None, :]
-    ink_dist = np.linalg.norm(diff, axis=2)
+    ink_dist = np.sqrt(np.sum(diff * diff, axis=2))
 
     line_kernel = max(20, int(round(0.04 * min(img_h, img_w))))
     clean_ink = _strip_structural_lines(ink_dist, line_len=line_kernel)
@@ -325,19 +413,21 @@ def _extract_single_region(
     fname = Path(source_path).name
 
     chrom_mask = (chroma >= 26.0) & (clean_ink >= 24.0)
+    n_chrom = int(np.sum(chrom_mask))
     # Guard against continuous heatmaps/photos where >35% of the entire box is solid chromatic fill
-    if 40 <= int(np.sum(chrom_mask)) <= int(0.35 * img_h * img_w):
-        r_ch = arr[:, :, 0]
-        g_ch = arr[:, :, 1]
-        b_ch = arr[:, :, 2]
-        hue = np.mod(
-            np.arctan2(math.sqrt(3.0) * (g_ch - b_ch), 2.0 * r_ch - g_ch - b_ch),
-            2.0 * math.pi,
+    if 40 <= n_chrom <= int(0.35 * img_h * img_w):
+        cy_idx, cx_idx = np.nonzero(chrom_mask)
+        r_c = arr[cy_idx, cx_idx, 0]
+        g_c = arr[cy_idx, cx_idx, 1]
+        b_c = arr[cy_idx, cx_idx, 2]
+        hue_c = np.mod(
+            np.arctan2(np.float32(math.sqrt(3.0)) * (g_c - b_c), 2.0 * r_c - g_c - b_c),
+            np.float32(2.0 * math.pi),
         )
         n_bins = 36
         bin_width = (2.0 * math.pi) / n_bins
         hist, _ = np.histogram(
-            hue[chrom_mask], bins=n_bins, range=(0.0, 2.0 * math.pi), weights=chroma[chrom_mask]
+            hue_c, bins=n_bins, range=(0.0, 2.0 * math.pi), weights=chroma[cy_idx, cx_idx]
         )
 
         padded = np.concatenate([[hist[-1]], hist, [hist[0]]])
@@ -363,29 +453,39 @@ def _extract_single_region(
             if len(chosen_peaks) >= 6:
                 break
 
-        for h_idx, p_ang in enumerate(chosen_peaks):
-            ang_diff = np.abs(np.mod(hue - p_ang + math.pi, 2.0 * math.pi) - math.pi)
-            layer_mask = chrom_mask & (ang_diff <= 0.48)
-            pts = _extract_layer_peaks(chroma * 0.6 + clean_ink * 0.4, layer_mask)
-            if min_points <= len(pts) <= 1500:
-                xs = np.asarray([p[0] for p in pts], dtype=np.float64)
-                ys = np.asarray([p[1] for p in pts], dtype=np.float64)
-                deg = int(round(math.degrees(p_ang))) % 360
-                loc = f"{image_label} hue={deg}deg (n={len(pts)})"
-                out.append(
-                    ExtractedSeries(
-                        series_id=f"{fname}:{image_label}:hue{deg}",
-                        source_path=source_path,
-                        format_type="raster",
-                        kind="raster_cloud_2d",
-                        locator=loc,
-                        values=xs,
-                        paired_values=ys,
-                        paired_locator=f"{loc} axis=y",
-                        group_key=f"{image_label}:hue{deg}",
-                        metadata={"layer_index": h_idx, "hue_deg": deg},
-                    )
+        if chosen_peaks:
+            comb_field = chroma * np.float32(0.6) + clean_ink * np.float32(0.4)
+            layer_mask = np.zeros((img_h, img_w), dtype=bool)
+            for h_idx, p_ang in enumerate(chosen_peaks):
+                ang_diff = np.abs(
+                    np.mod(hue_c - np.float32(p_ang - math.pi), np.float32(2.0 * math.pi))
+                    - np.float32(math.pi)
                 )
+                sel = ang_diff <= np.float32(0.48)
+                if int(np.sum(sel)) < min_points:
+                    continue
+                layer_mask.fill(False)
+                layer_mask[cy_idx[sel], cx_idx[sel]] = True
+                pts = _extract_layer_peaks(comb_field, layer_mask)
+                if min_points <= len(pts) <= 1500:
+                    xs = np.asarray([p[0] for p in pts], dtype=np.float64)
+                    ys = np.asarray([p[1] for p in pts], dtype=np.float64)
+                    deg = int(round(math.degrees(p_ang))) % 360
+                    loc = f"{image_label} hue={deg}deg (n={len(pts)})"
+                    out.append(
+                        ExtractedSeries(
+                            series_id=f"{fname}:{image_label}:hue{deg}",
+                            source_path=source_path,
+                            format_type="raster",
+                            kind="raster_cloud_2d",
+                            locator=loc,
+                            values=xs,
+                            paired_values=ys,
+                            paired_locator=f"{loc} axis=y",
+                            group_key=f"{image_label}:hue{deg}",
+                            metadata={"layer_index": h_idx, "hue_deg": deg},
+                        )
+                    )
 
     achrom_candidates = clean_ink[chroma < 26.0]
     if achrom_candidates.size > 100:
@@ -422,27 +522,48 @@ def extract_raster_image_obj(
     source_path: str,
     image_label: str = "raster",
     min_points: int = 14,
+    native_pixels: int | None = None,
 ) -> list[ExtractedSeries]:
     """Decompose a single-panel or multi-panel raster figure into per-panel hue/achromatic 2D clouds."""
-    rgb_img = _to_opaque_rgb(pil_img)
-    orig_w, orig_h = rgb_img.size
-    if orig_w < 80 or orig_h < 80:
+    orig_w, orig_h = pil_img.size
+    true_pixels = native_pixels if native_pixels is not None else (orig_w * orig_h)
+    if orig_w < 120 or orig_h < 120:
+        return []
+    if max(orig_w, orig_h) > 6.5 * min(orig_w, orig_h):
+        return []
+
+    # Fast (<0.25ms) coarse thumbnail background screen before full RGBA compositing / float32 decode
+    tw = min(160, orig_w)
+    th = min(160, orig_h)
+    thumb_rgb = _to_opaque_rgb(pil_img.resize((tw, th), Image.Resampling.NEAREST))
+    thumb_purity = _measure_light_canvas_purity(np.asarray(thumb_rgb, dtype=np.uint8))
+    min_whole_purity = 0.18 if (orig_w >= 350 and orig_h >= 350) else 0.45
+    if thumb_purity < min_whole_purity:
         return []
 
     max_dim = max(orig_w, orig_h)
-    if max_dim > 2200:
-        scale = 2200.0 / max_dim
-        rgb_img = rgb_img.resize(
-            (max(80, int(round(orig_w * scale))), max(80, int(round(orig_h * scale)))),
-            Image.Resampling.BILINEAR,
-        )
+    if max_dim > 1500:
+        scale = 1280.0 / max_dim
+        target_size = (max(120, int(round(orig_w * scale))), max(120, int(round(orig_h * scale))))
+        if pil_img.mode == "P" and "transparency" not in pil_img.info:
+            rgb_img = pil_img.resize(target_size, Image.Resampling.NEAREST).convert("RGB")
+        elif pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+            rgb_img = _to_opaque_rgb(pil_img.resize(target_size, Image.Resampling.BILINEAR))
+        else:
+            rgb_img = pil_img.resize(target_size, Image.Resampling.BILINEAR).convert("RGB")
+    else:
+        rgb_img = _to_opaque_rgb(pil_img)
 
-    arr = np.asarray(rgb_img, dtype=np.float32)
-    boxes = _detect_closed_subplot_boxes(arr)
-    if len(boxes) >= 2:
+    arr_u8 = np.asarray(rgb_img, dtype=np.uint8)
+    boxes = _detect_closed_subplot_boxes(arr_u8)
+    img_area = arr_u8.shape[0] * arr_u8.shape[1]
+    if len(boxes) >= 2 or (
+        len(boxes) == 1
+        and ((boxes[0][1] - boxes[0][0]) * (boxes[0][3] - boxes[0][2])) < 0.55 * img_area
+    ):
         results: list[ExtractedSeries] = []
         for p_idx, (y0, y1, x0, x1) in enumerate(boxes):
-            sub_arr = arr[y0:y1, x0:x1, :]
+            sub_arr = arr_u8[y0:y1, x0:x1, :]
             results.extend(
                 _extract_single_region(
                     sub_arr,
@@ -451,10 +572,14 @@ def extract_raster_image_obj(
                     min_points=min_points,
                 )
             )
-        if results:
+        if results or true_pixels >= 4_500_000:
             return results
 
-    return _extract_single_region(arr, source_path=source_path, image_label=image_label, min_points=min_points)
+    # Full-page high-DPI scans (>=4.5MP) without sub-panel plot axes are text/table/photo page composites
+    if true_pixels >= 4_500_000:
+        return []
+
+    return _extract_single_region(arr_u8, source_path=source_path, image_label=image_label, min_points=min_points)
 
 
 def extract_raster_file(path: Path, min_points: int = 14) -> list[ExtractedSeries]:

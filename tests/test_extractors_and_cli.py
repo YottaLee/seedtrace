@@ -208,3 +208,29 @@ def test_cli_zero_setup_multi_target_outdir_and_matlab_replay(tmp_path: Path) ->
     )
     mat_txt = mat_out.read_text(encoding="utf-8")
     assert "rng('default');" in mat_txt and "randn(" in mat_txt
+
+    # 3. Multi-core `--workers 2` batch scan must match single-worker hits and FWER net_bits identically
+    par_json = tmp_path / "par_scan.json"
+    assert (
+        cli_main(
+            [
+                "scan",
+                str(csv_a),
+                str(csv_b),
+                "--index-dir",
+                str(fresh_idx),
+                "--workers",
+                "2",
+                "--out-json",
+                str(par_json),
+                "--quiet",
+            ]
+        )
+        == 0
+    )
+    par_payload = json.loads(par_json.read_text(encoding="utf-8"))
+    assert len(par_payload["hits"]) == len(payload["hits"])
+    for h_seq, h_par in zip(payload["hits"], par_payload["hits"]):
+        assert h_seq["stream_id"] == h_par["stream_id"]
+        assert h_seq["seed"] == h_par["seed"]
+        assert abs(h_seq["net_bits"] - h_par["net_bits"]) < 1e-9

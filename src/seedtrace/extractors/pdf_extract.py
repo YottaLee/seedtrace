@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import io
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
 import pdfplumber
+from PIL import Image
 from pypdf import PdfReader
 from pypdf.generic import ContentStream
+from pypdf.generic._image_xobject import _xobj_to_image
 
-from seedtrace.extractors.raster_scatter import extract_raster_from_bytes
+from seedtrace.extractors.raster_scatter import extract_raster_image_obj
 from seedtrace.extractors.tabular import rows_to_series
 from seedtrace.models import ExtractedSeries
+
+_PDF_NUM_TOK_RE = re.compile(
+    r"^[+-−]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-−]?\d+)?(?:±[+-−]?\d+\.?\d*)?%?$"
+)
 
 PdfMatrix = tuple[float, float, float, float, float, float]  # Row-vector PDF matrix [a b c d e f]
 PDF_IDENTITY: PdfMatrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -47,14 +55,15 @@ def _extract_page_vector_primitives(
     reader: PdfReader,
     page_idx: int,
     min_len: int = 6,
-) -> list[ExtractedSeries]:
-    """Walk a PDF page's ContentStream with full CTM stack and Form XObject handling."""
+) -> tuple[list[ExtractedSeries], int, int]:
+    """Walk a PDF page's ContentStream with full CTM stack, Form XObject handling, and table rule counts."""
     contents = page.get_contents()
     if contents is None:
-        return []
+        return [], 0, 0
 
     marker_clusters: dict[str, list[tuple[float, float]]] = defaultdict(list)
     curves: list[tuple[str, list[tuple[float, float]]]] = []
+    rule_counts = [0, 0]  # [horiz_rules, vert_rules]
 
     def _walk_stream(
         stream_obj: Any,
@@ -161,6 +170,11 @@ def _extract_page_vector_primitives(
                     bw = max(xs) - min(xs)
                     bh = max(ys) - min(ys)
                     is_filled = op in ("f", "F", "f*", "B", "B*", "b", "b*")
+
+                    if bw >= 65.0 and bh <= 3.5:
+                        rule_counts[0] += 1
+                    elif bh >= 30.0 and bw <= 3.5:
+                        rule_counts[1] += 1
 
                     # Small compact glyph -> inline scatter marker
                     if (
@@ -298,66 +312,264 @@ def _extract_page_vector_primitives(
             )
         )
 
-    return out
+    return out, rule_counts[0], rule_counts[1]
+
+
+def _decode_pdf_image_fast(xobj: Any, w: int, h: int) -> Image.Image | None:
+    """Decode common DCTDecode and FlateDecode PDF /Image XObjects directly to PIL without pypdf's PNG re-encode."""
+    has_smask = "/SMask" in xobj or "/Mask" in xobj
+    flt = xobj.get("/Filter")
+    if isinstance(flt, list) and len(flt) == 1:
+        flt = flt[0]
+    flt_str = str(flt) if flt is not None else ""
+
+    # 1. Embedded JPEG (/DCTDecode): open compressed stream directly and use libjpeg 1/2..1/8 DCT draft scaling
+    if not has_smask and flt_str == "/DCTDecode":
+        raw_jpeg = getattr(xobj, "_data", None)
+        if isinstance(raw_jpeg, (bytes, bytearray)) and len(raw_jpeg) > 16:
+            try:
+                im = Image.open(io.BytesIO(raw_jpeg))
+                if max(w, h) > 1500:
+                    im.draft("RGB", (1150, 1150))
+                im.load()
+                return im
+            except Exception:
+                pass
+
+    # 2. Unpredicted 8-bit FlateDecode (RGB, Gray, or Indexed palette): wrap raw decompressed buffer directly
+    if not has_smask and flt_str == "/FlateDecode" and "/DecodeParms" not in xobj:
+        bpc = int(xobj.get("/BitsPerComponent", 8) or 8)
+        if bpc == 8:
+            try:
+                raw_pcm = xobj.get_data()
+                cs = xobj.get("/ColorSpace")
+                if hasattr(cs, "get_object"):
+                    cs = cs.get_object()
+                if len(raw_pcm) == w * h * 3:
+                    return Image.frombytes("RGB", (w, h), raw_pcm)
+                if len(raw_pcm) == w * h:
+                    if isinstance(cs, list) and len(cs) >= 4 and str(cs[0]) == "/Indexed":
+                        lut_obj = cs[3].get_object() if hasattr(cs[3], "get_object") else cs[3]
+                        lut_bytes = (
+                            lut_obj.get_data()
+                            if hasattr(lut_obj, "get_data")
+                            else (bytes(lut_obj) if isinstance(lut_obj, (bytes, bytearray)) else str(lut_obj).encode("latin1"))
+                        )
+                        if len(lut_bytes) >= 3:
+                            im_p = Image.frombytes("P", (w, h), raw_pcm)
+                            im_p.putpalette(lut_bytes[:768])
+                            return im_p
+                    else:
+                        return Image.frombytes("L", (w, h), raw_pcm)
+            except Exception:
+                pass
+
+    # 3. General fallback (SMask, PNG predictors, JPXDecode, 1/2/4-bit streams)
+    _ext, img_bytes, pil_im = _xobj_to_image(xobj)
+    if pil_im is not None:
+        return pil_im
+    if img_bytes:
+        im_fb = Image.open(io.BytesIO(img_bytes))
+        im_fb.load()
+        return im_fb
+    return None
+
+
+def _extract_page_candidate_rasters(
+    page: Any,
+    source_path: str,
+    page_idx: int,
+) -> list[ExtractedSeries]:
+    """Inspect PDF /Image XObject headers first, skipping icons, thin strips, masks, and >22MP photos without stream decompression."""
+    results: list[ExtractedSeries] = []
+    seen_ids: set[int] = set()
+    img_counter = 0
+
+    def _walk_resources(res_obj: Any, depth: int = 0) -> None:
+        nonlocal img_counter
+        if depth > 6 or not res_obj:
+            return
+        try:
+            res_dict = res_obj.get_object() if hasattr(res_obj, "get_object") else res_obj
+            xobjects = res_dict.get("/XObject")
+            if not xobjects:
+                return
+            if hasattr(xobjects, "get_object"):
+                xobjects = xobjects.get_object()
+        except Exception:
+            return
+
+        for _xname, raw_ref in xobjects.items():
+            try:
+                obj_key = id(raw_ref)
+                xobj = raw_ref.get_object() if hasattr(raw_ref, "get_object") else raw_ref
+                obj_id = id(xobj)
+                if obj_id in seen_ids or obj_key in seen_ids:
+                    continue
+                seen_ids.add(obj_id)
+                seen_ids.add(obj_key)
+
+                subtype = str(xobj.get("/Subtype", ""))
+                if subtype == "/Form":
+                    _walk_resources(xobj.get("/Resources"), depth + 1)
+                    continue
+                if subtype != "/Image":
+                    continue
+                if bool(xobj.get("/ImageMask", False)):
+                    continue
+
+                w = int(xobj.get("/Width", 0) or 0)
+                h = int(xobj.get("/Height", 0) or 0)
+                if w < 120 or h < 120:
+                    continue
+                if max(w, h) > 5.0 * min(w, h):
+                    continue
+                if w * h > 22_000_000:
+                    continue
+
+                cur_idx = img_counter
+                img_counter += 1
+                pil_im = _decode_pdf_image_fast(xobj, w, h)
+                if pil_im is None:
+                    continue
+                ras_series = extract_raster_image_obj(
+                    pil_im,
+                    source_path=source_path,
+                    image_label=f"page={page_idx + 1} img={cur_idx}",
+                    native_pixels=w * h,
+                )
+
+                for rs in ras_series:
+                    rs.format_type = "pdf_raster"
+                    results.append(rs)
+            except Exception:
+                continue
+
+    _walk_resources(page.get("/Resources"), depth=0)
+    return results
+
+
+def _page_may_contain_table(
+    raw_txt: str,
+    h_rules: int,
+    v_rules: int,
+    min_len: int,
+    has_vector_plots: bool = False,
+) -> tuple[bool, bool]:
+    """Fast text + vector-ruling screen so pdfplumber only parses pages with plausible numeric tables."""
+    if not raw_txt:
+        return False, False
+
+    txt_low = raw_txt.lower()
+    has_kw = ("table" in txt_low) or ("tab." in txt_low)
+
+    multi_num_rows = 0
+    consec_multi = 0
+    max_consec_multi = 0
+    gap_budget = 0
+    solo_num_lines = 0
+    for ln in raw_txt.splitlines():
+        toks = ln.split()
+        if not toks:
+            continue
+        n_num = 0
+        n_long_alpha = 0
+        for t in toks:
+            cleaned = t.strip(",;()[]")
+            if cleaned and _PDF_NUM_TOK_RE.match(cleaned):
+                n_num += 1
+            elif len(cleaned) >= 4 and cleaned.isalpha():
+                n_long_alpha += 1
+        if n_num >= 2 and n_num >= n_long_alpha:
+            multi_num_rows += 1
+            consec_multi += 1
+            gap_budget = 1
+            if consec_multi > max_consec_multi:
+                max_consec_multi = consec_multi
+        else:
+            if len(toks) == 1 and n_num == 1:
+                solo_num_lines += 1
+            if gap_budget > 0:
+                gap_budget -= 1
+            else:
+                consec_multi = 0
+
+    # Titled tables ("Table 1", "Extended Data Table")
+    if has_kw and (multi_num_rows >= 2 or solo_num_lines >= 2 * min_len):
+        return True, has_kw
+    # Untitled tables require consecutive multi-number rows (distinguishing table rows from scattered subplot X-axes)
+    if max_consec_multi >= max(4, min_len - 1):
+        return True, has_kw
+    if not has_vector_plots and h_rules >= 4 and v_rules >= 3 and (
+        multi_num_rows >= 2 or solo_num_lines >= 2 * min_len
+    ):
+        return True, has_kw
+    return False, has_kw
 
 
 def extract_pdf_file(path: Path, min_len: int = 6) -> list[ExtractedSeries]:
-    """Extract both vector plot sequences (markers & curves) and text tables from a PDF."""
+    """Extract vector plot sequences (markers & curves), embedded scatter rasters, and text tables from a PDF."""
     src = str(path)
     fname = path.name
     results: list[ExtractedSeries] = []
 
-    # 1. Vector graphics pass via ISO 32000-1 CTM ContentStream walker
+    # 1. Vector graphics pass via ISO 32000-1 CTM ContentStream walker + per-page rule hints
     reader = PdfReader(src)
+    page_has_vec: list[bool] = []
+    page_rules: list[tuple[int, int]] = []
     for page_idx, page in enumerate(reader.pages):
-        vec_series = _extract_page_vector_primitives(page, reader, page_idx, min_len=min_len)
+        vec_series, h_rules, v_rules = _extract_page_vector_primitives(
+            page, reader, page_idx, min_len=min_len
+        )
+        page_has_vec.append(bool(vec_series))
+        page_rules.append((h_rules, v_rules))
         for s in vec_series:
             s.source_path = src
             s.series_id = f"{fname}:{s.series_id}"
             results.append(s)
 
-    # 2. Embedded raster figure images inside PDF pages (when vector markers are absent on that page)
+    # 2. Embedded raster figure images inside PDF pages (only when vector series are absent & header matches 2D plot geometry)
     for page_idx, page in enumerate(reader.pages):
-        has_page_vec = any(
-            s.format_type == "pdf_vector" and s.locator.startswith(f"page={page_idx + 1} ")
-            for s in results
-        )
-        if has_page_vec:
+        if page_has_vec[page_idx]:
             continue
+        results.extend(_extract_page_candidate_rasters(page, src, page_idx))
+
+    # 3. On-demand typeset text tables pass: pre-screen pages via pypdf text + vector rule counts
+    candidate_table_pages: list[tuple[int, str, bool]] = []
+    for page_idx, page in enumerate(reader.pages):
         try:
-            for img_idx, img_file in enumerate(page.images):
-                ras_series = extract_raster_from_bytes(
-                    img_file.data,
-                    source_path=src,
-                    image_label=f"page={page_idx + 1} img={img_idx}",
-                )
-                for rs in ras_series:
-                    rs.format_type = "pdf_raster"
-                    results.append(rs)
+            raw_txt = page.extract_text() or ""
         except Exception:
-            pass
+            raw_txt = ""
+        h_r, v_r = page_rules[page_idx]
+        may_have_tbl, has_kw = _page_may_contain_table(
+            raw_txt, h_r, v_r, min_len, has_vector_plots=page_has_vec[page_idx]
+        )
+        if may_have_tbl:
+            candidate_table_pages.append((page_idx, raw_txt, has_kw))
 
-    # 3. Typeset text tables pass via pdfplumber (bordered) + three-line borderless table fallback
-    try:
-        with pdfplumber.open(src) as pdf:
-            for page_idx, ppage in enumerate(pdf.pages):
-                tables = ppage.extract_tables() or []
-                added_on_page = 0
-                for t_idx, rows in enumerate(tables):
-                    if rows:
-                        extracted_t = rows_to_series(
-                            rows,
-                            src,
-                            "pdf_table",
-                            table_label=f"page={page_idx + 1} table={t_idx}",
-                            min_len=min_len,
-                        )
-                        added_on_page += len(extracted_t)
-                        results.extend(extracted_t)
+    if candidate_table_pages:
+        try:
+            with pdfplumber.open(src) as pdf:
+                n_ppages = len(pdf.pages)
+                for page_idx, raw_txt, has_kw in candidate_table_pages:
+                    if page_idx >= n_ppages:
+                        continue
+                    tables = pdf.pages[page_idx].extract_tables() or []
+                    added_on_page = 0
+                    for t_idx, rows in enumerate(tables):
+                        if rows:
+                            extracted_t = rows_to_series(
+                                rows,
+                                src,
+                                "pdf_table",
+                                table_label=f"page={page_idx + 1} table={t_idx}",
+                                min_len=min_len,
+                            )
+                            added_on_page += len(extracted_t)
+                            results.extend(extracted_t)
 
-                if added_on_page == 0 and page_idx < len(reader.pages):
-                    raw_txt = reader.pages[page_idx].extract_text() or ""
-                    if "table" in raw_txt.lower():
+                    if added_on_page == 0 and has_kw:
                         tok_rows = [
                             ln.split()
                             for ln in raw_txt.splitlines()
@@ -373,8 +585,8 @@ def extract_pdf_file(path: Path, min_len: int = 6) -> list[ExtractedSeries]:
                                     min_len=min_len,
                                 )
                             )
-    except Exception:
-        # Gracefully continue with vector series if a malformed font table trips pdfminer
-        pass
+        except Exception:
+            # Gracefully continue with vector series if a malformed font table trips pdfminer
+            pass
 
     return results

@@ -27,8 +27,64 @@ ALL_ENGINES: tuple[str, ...] = (
 
 _INV_2POW32 = 2.3283064365386963e-10  # 2^-32, exact constant in R's RNG.c & Stata kiss32
 _R_INVERSION_BIG = 134217728.0        # 2^27, exact constant in R's snorm.c
+_PY_RANDOM_SCALE53 = 1.0 / 9007199254740992.0  # 2^-53, exact constant in CPython _randommodule.c
+_PY_RANDOM_NV_MAGIC = 4.0 * math.exp(-0.5) / math.sqrt(2.0)
 _STATA_LAUNCH_SEED = 123456789
 _SPSS_DEFAULT_SEED = 2000000
+
+
+def _py_random_draw(seed: int, distribution: str, count: int) -> np.ndarray:
+    """Bit-exact C-speed CPython `random.Random` generator via NumPy MT19937 state injection."""
+    rng = _py_random.Random(int(seed))
+    _, st, _ = rng.getstate()
+    bg = MT19937()
+    bg.state = {
+        "bit_generator": "MT19937",
+        "state": {
+            "key": np.asarray(st[:624], dtype=np.uint32),
+            "pos": int(st[624]),
+        },
+    }
+
+    if distribution == "uniform":
+        raw = bg.random_raw(2 * count)
+        a = (raw[0::2] >> np.uint64(5)).astype(np.float64)
+        b = (raw[1::2] >> np.uint64(6)).astype(np.float64)
+        return (a * 67108864.0 + b) * _PY_RANDOM_SCALE53
+
+    if distribution == "normal":
+        n_pairs = (count + 1) // 2
+        raw = bg.random_raw(4 * n_pairs)
+        a = (raw[0::2] >> np.uint64(5)).astype(np.float64)
+        b = (raw[1::2] >> np.uint64(6)).astype(np.float64)
+        u = (a * 67108864.0 + b) * _PY_RANDOM_SCALE53
+        x2pi = u[0::2] * (2.0 * math.pi)
+        g2rad = np.sqrt(-2.0 * np.log(1.0 - u[1::2]))
+        out = np.empty(2 * n_pairs, dtype=np.float64)
+        out[0::2] = np.cos(x2pi) * g2rad
+        out[1::2] = np.sin(x2pi) * g2rad
+        return out[:count]
+
+    if distribution == "normal_nv":
+        collected: list[np.ndarray] = []
+        got = 0
+        while got < count:
+            need_pairs = max(64, int((count - got) * 1.48) + 32)
+            raw = bg.random_raw(4 * need_pairs)
+            a = (raw[0::2] >> np.uint64(5)).astype(np.float64)
+            b = (raw[1::2] >> np.uint64(6)).astype(np.float64)
+            u = (a * 67108864.0 + b) * _PY_RANDOM_SCALE53
+            u1 = u[0::2]
+            u2 = 1.0 - u[1::2]
+            z = _PY_RANDOM_NV_MAGIC * (u1 - 0.5) / u2
+            keep = (z * z * 0.25) <= -np.log(u2)
+            acc = z[keep]
+            if acc.shape[0] > 0:
+                collected.append(acc)
+                got += int(acc.shape[0])
+        return np.concatenate(collected)[:count]
+
+    raise ValueError(f"Unsupported distribution {distribution!r} for py_random")
 
 
 # ---------------------------------------------------------------------------
@@ -451,17 +507,7 @@ def generate_raw_draws(engine: str, distribution: str, seed: int, count: int) ->
         raise ValueError(f"Unsupported distribution {distribution!r} for {engine}")
 
     if engine == "py_random":
-        rng = _py_random.Random(int(seed))
-        if distribution == "uniform":
-            rd = rng.random
-            return np.fromiter((rd() for _ in range(count)), dtype=np.float64, count=count)
-        if distribution == "normal":
-            gs = rng.gauss
-            return np.fromiter((gs(0.0, 1.0) for _ in range(count)), dtype=np.float64, count=count)
-        if distribution == "normal_nv":
-            nv = rng.normalvariate
-            return np.fromiter((nv(0.0, 1.0) for _ in range(count)), dtype=np.float64, count=count)
-        raise ValueError(f"Unsupported distribution {distribution!r} for {engine}")
+        return _py_random_draw(int(seed), distribution, count)
 
     if engine == "r_mt19937":
         return _r_mt19937_draw(int(seed), distribution, count)

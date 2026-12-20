@@ -75,12 +75,41 @@ def _build_l1_proximity_lut(
     return lut_2d.ravel()
 
 
+def _exact_minmax_T(
+    contig_T: np.ndarray,
+    b_min16: np.ndarray,
+    b_max16: np.ndarray,
+    off: int,
+    m: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact `(1, n_contig)` min and max over `[off : off + m]` in O(m/16) via 16-draw summary blocks."""
+    end = off + m
+    n_blk_avail = int(b_min16.shape[0])
+    b0 = (off + 15) >> 4
+    b1 = min(end >> 4, n_blk_avail)
+    if b0 >= b1:
+        sl = contig_T[off:end, :]
+        return sl.min(axis=0, keepdims=True), sl.max(axis=0, keepdims=True)
+    lo = b_min16[b0:b1, :].min(axis=0)
+    hi = b_max16[b0:b1, :].max(axis=0)
+    if off < (b0 << 4):
+        head = contig_T[off : (b0 << 4), :]
+        lo = np.minimum(lo, head.min(axis=0))
+        hi = np.maximum(hi, head.max(axis=0))
+    if (b1 << 4) < end:
+        tail = contig_T[(b1 << 4) : end, :]
+        lo = np.minimum(lo, tail.min(axis=0))
+        hi = np.maximum(hi, tail.max(axis=0))
+    return lo[None, :], hi[None, :]
+
+
 def _verify_2d_alignment(
     u_obs: np.ndarray,
     v_obs: np.ndarray,
     zx: np.ndarray,
     zy: np.ndarray,
     flip_y: bool = True,
+    obs_stats: tuple[float, float, float, float, np.ndarray] | None = None,
 ) -> dict[str, float] | None:
     """Align `(zx, zy)` to pixel cloud `(u_obs, v_obs)` via outer-box init + Trimmed-ICP + 1-to-1 Binomial test."""
     k_det = int(u_obs.shape[0])
@@ -88,13 +117,18 @@ def _verify_2d_alignment(
     if k_det < 12 or m_tmpl < 12:
         return None
 
-    u_p02, u_p98 = float(np.percentile(u_obs, 2)), float(np.percentile(u_obs, 98))
-    v_p02, v_p98 = float(np.percentile(v_obs, 2)), float(np.percentile(v_obs, 98))
-    w_span = u_p98 - u_p02
-    h_span = v_p98 - v_p02
-    # Reject 1D degenerate horizontal/vertical strips (not genuine 2D scatter clouds)
-    if w_span < 20.0 or h_span < 20.0:
-        return None
+    if obs_stats is not None:
+        w_span, h_span, u_center, v_center, obs_norm = obs_stats
+    else:
+        u_p02, u_p98 = float(np.percentile(u_obs, 2)), float(np.percentile(u_obs, 98))
+        v_p02, v_p98 = float(np.percentile(v_obs, 2)), float(np.percentile(v_obs, 98))
+        w_span = u_p98 - u_p02
+        h_span = v_p98 - v_p02
+        if w_span < 20.0 or h_span < 20.0:
+            return None
+        u_center = 0.5 * (u_p02 + u_p98)
+        v_center = 0.5 * (v_p02 + v_p98)
+        obs_norm = np.column_stack([u_obs / w_span, v_obs / h_span])
 
     zx_p02, zx_p98 = float(np.percentile(zx, 2)), float(np.percentile(zx, 98))
     zy_p02, zy_p98 = float(np.percentile(zy, 2)), float(np.percentile(zy, 98))
@@ -106,12 +140,8 @@ def _verify_2d_alignment(
     # Outer [P2, P98] box initialization is invariant to dense-core marker occlusion!
     bx_base = w_span / zx_span
     by_base = (-h_span / zy_span) if flip_y else (h_span / zy_span)
-    u_center = 0.5 * (u_p02 + u_p98)
-    v_center = 0.5 * (v_p02 + v_p98)
     zx_center = 0.5 * (zx_p02 + zx_p98)
     zy_center = 0.5 * (zy_p02 + zy_p98)
-
-    obs_norm = np.column_stack([u_obs / w_span, v_obs / h_span])
 
     best_icp: tuple[int, float, float, float, float] | None = None
     # Try outer-box scale (1.0) and slight shrink (0.86) in case 1-2 marginal text specks widened P2..P98
@@ -234,19 +264,20 @@ def scan_raster_2d_cloud(
     if k_det < 14 or v_obs.shape != u_obs.shape:
         return []
 
-    v_flipped = -v_obs
-    lut = _build_l1_proximity_lut(u_obs, v_flipped, grid_n=32)
-
-    contig_rows: list[int] = []
-    for s_idx, spec in enumerate(index.specs):
-        if spec.stride_mode == "contiguous":
-            base_r = s_idx * index.num_seeds
-            for off_r in range(index.num_seeds):
-                contig_rows.append(base_r + off_r)
-
-    if not contig_rows:
+    # Reject 1D degenerate horizontal/vertical strips up-front before touching indexed streams
+    u_p02, u_p98 = float(np.percentile(u_obs, 2)), float(np.percentile(u_obs, 98))
+    v_p02, v_p98 = float(np.percentile(v_obs, 2)), float(np.percentile(v_obs, 98))
+    w_span = u_p98 - u_p02
+    h_span = v_p98 - v_p02
+    if w_span < 20.0 or h_span < 20.0:
         return []
-    row_arr = np.asarray(contig_rows, dtype=np.int32)
+    obs_stats = (
+        w_span,
+        h_span,
+        0.5 * (u_p02 + u_p98),
+        0.5 * (v_p02 + v_p98),
+        np.column_stack([u_obs / w_span, v_obs / h_span]),
+    )
 
     min_m = max(14, int(math.floor(0.85 * k_det)))
     max_m = min(index.stream_length // 2, max(k_det + 12, int(math.ceil(2.25 * k_det))))
@@ -256,66 +287,195 @@ def scan_raster_2d_cloud(
     if not cand_ms:
         return []
 
+    fast_cap = int(getattr(index, "prefix_cols", 864))
+    has_full_mm = getattr(index, "_legacy_streams_mm", None) is not None
     layouts: list[tuple[int, int, int, str]] = []
     for m in cand_ms:
         for group_off in (0, 2 * m, 3 * m):
             if group_off + 2 * m <= index.stream_length:
+                if group_off > 0 and (group_off + 2 * m > fast_cap) and not has_full_mm:
+                    continue
                 layouts.append((m, group_off, group_off + m, "split"))
     m_inter = min(max(k_det, int(round(1.25 * k_det))), index.stream_length // 2)
-    if m_inter >= 14:
+    if m_inter >= 14 and (2 * m_inter <= fast_cap or has_full_mm or not layouts):
         layouts.append((m_inter, 0, 0, "interleaved"))
+    if not layouts:
+        return []
 
-    grid_n = 32
-    g_n_f32 = np.float32(grid_n)
-    half_f32 = np.float32(0.5)
-    inv_pad = np.float32(1.0 / 1.12)
+    max_col_needed = max(
+        (oy + m) if lmode == "split" else (2 * m) for m, _ox, oy, lmode in layouts
+    )
+    row_arr, contig_T, b_min16, b_max16 = index.get_contiguous_cloud_T(cols=max_col_needed)
+    if row_arr.shape[0] == 0:
+        return []
+    if contig_T.shape[0] < max_col_needed:
+        contig_T = np.ascontiguousarray(index.streams[row_arr, :max_col_needed].T, dtype=np.float32)
 
-    top_Verify: list[tuple[float, int, int, int, int, str]] = []
-    streams_sub = index.streams[row_arr]
+    v_flipped = -v_obs
+    lut_f32 = _build_l1_proximity_lut(u_obs, v_flipped, grid_n=32)
 
-    for m, ox, oy, lmode in layouts:
-        if lmode == "split":
-            xb = streams_sub[:, ox : ox + m]
-            yb = streams_sub[:, oy : oy + m]
+    n_contig = int(row_arr.shape[0])
+    coarse_cap = 24
+    scratch_f32 = np.empty((coarse_cap, n_contig), dtype=np.float32)
+    cell_u16 = np.empty((coarse_cap, n_contig), dtype=np.uint16)
+
+    # Bounded LRU cache on `index` for image-independent 1D coarse grid indices `(off, m, stride) -> (q_u16, sc, bi)`
+    q1d_cache: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray, np.ndarray]] = getattr(
+        index, "_cloud_q1d_cache", {}
+    )
+    if not hasattr(index, "_cloud_q1d_cache"):
+        setattr(index, "_cloud_q1d_cache", q1d_cache)
+
+    def _get_1d_coarse(off: int, m: int, stride: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ck = (off, m, stride)
+        hit = q1d_cache.get(ck)
+        if hit is not None:
+            return hit
+        k_s = min(coarse_cap, m)
+        if stride == 1:
+            lo, hi = _exact_minmax_T(contig_T, b_min16, b_max16, off, m)
+            sub_blk = contig_T[off : off + k_s, :]
         else:
-            xb = streams_sub[:, 0 : 2 * m : 2]
-            yb = streams_sub[:, 1 : 2 * m : 2]
+            full_s = contig_T[off : off + stride * m : stride, :]
+            lo = full_s.min(axis=0, keepdims=True)
+            hi = full_s.max(axis=0, keepdims=True)
+            sub_blk = full_s[:k_s, :]
+        sc = np.float32(32.0 / 1.12) / np.maximum(hi - lo, np.float32(1e-9))
+        bi = np.float32(16.0) - np.float32(0.5) * (lo + hi) * sc
+        buf = scratch_f32[:k_s, :]
+        np.multiply(sub_blk, sc, out=buf)
+        np.add(buf, bi, out=buf)
+        np.clip(buf, np.float32(0.0), np.float32(31.0), out=buf)
+        q_u16 = buf.astype(np.uint16)
+        if len(q1d_cache) >= 96:
+            q1d_cache.pop(next(iter(q1d_cache)))
+        q1d_cache[ck] = (q_u16, sc, bi)
+        return q_u16, sc, bi
 
-        # Zero-copy vectorized min/max outer-box normalization (8x faster than np.partition copies)
-        x_lo = np.min(xb, axis=1, keepdims=True)
-        x_hi = np.max(xb, axis=1, keepdims=True)
-        y_lo = np.min(yb, axis=1, keepdims=True)
-        y_hi = np.max(yb, axis=1, keepdims=True)
+    top_Verify: list[tuple[float, int, int, int, int, int, str]] = []
+    n_refine = min(64, n_contig)
+    k_top = min(5, n_refine)
 
-        x_mid = np.float32(0.5) * (x_lo + x_hi)
-        y_mid = np.float32(0.5) * (y_lo + y_hi)
-        x_inv = inv_pad / np.maximum(x_hi - x_lo, np.float32(1e-9))
-        y_inv = inv_pad / np.maximum(y_hi - y_lo, np.float32(1e-9))
+    for m in cand_ms:
+        k_s = min(coarse_cap, m)
+        for group_off in (0, 2 * m, 3 * m):
+            if group_off + 2 * m > contig_T.shape[0]:
+                continue
+            ox, oy = group_off, group_off + m
+            qx, sc_x, bi_x = _get_1d_coarse(ox, m, 1)
+            qy, sc_y, bi_y = _get_1d_coarse(oy, m, 1)
 
-        xn = ((xb - x_mid) * x_inv + half_f32) * g_n_f32
-        yn = ((yb - y_mid) * y_inv + half_f32) * g_n_f32
-        ix = np.clip(xn.astype(np.int32), 0, grid_n - 1)
-        iy = np.clip(yn.astype(np.int32), 0, grid_n - 1)
-        scores = lut[(ix << 5) | iy].sum(axis=1) / float(m)
+            cb = cell_u16[:k_s, :]
+            np.left_shift(qx, np.uint16(5), out=cb)
+            np.bitwise_or(cb, qy, out=cb)
+            coarse_scores = lut_f32[cb].sum(axis=0)
 
-        k_top = min(5, scores.shape[0])
-        top_local = np.argpartition(scores, -k_top)[-k_top:]
-        for loc_i in top_local:
-            top_Verify.append((float(scores[loc_i]), int(row_arr[loc_i]), m, ox, oy, lmode))
+            if m <= coarse_cap:
+                top_local = np.argpartition(coarse_scores, -k_top)[-k_top:]
+                inv_m = 1.0 / float(m)
+                for loc_i in top_local.tolist():
+                    top_Verify.append(
+                        (
+                            float(coarse_scores[loc_i]) * inv_m,
+                            loc_i,
+                            int(row_arr[loc_i]),
+                            m,
+                            ox,
+                            oy,
+                            "split",
+                        )
+                    )
+            else:
+                c_ref = np.argpartition(coarse_scores, -n_refine)[-n_refine:]
+                xf = np.clip(
+                    contig_T[ox : ox + m, c_ref] * sc_x[:, c_ref] + bi_x[:, c_ref],
+                    np.float32(0.0),
+                    np.float32(31.0),
+                ).astype(np.uint16)
+                yf = np.clip(
+                    contig_T[oy : oy + m, c_ref] * sc_y[:, c_ref] + bi_y[:, c_ref],
+                    np.float32(0.0),
+                    np.float32(31.0),
+                ).astype(np.uint16)
+                full_scores = lut_f32[(xf << np.uint16(5)) | yf].sum(axis=0) / float(m)
+                t5 = np.argpartition(full_scores, -k_top)[-k_top:]
+                for i5 in t5.tolist():
+                    loc_i = int(c_ref[i5])
+                    top_Verify.append(
+                        (
+                            float(full_scores[i5]),
+                            loc_i,
+                            int(row_arr[loc_i]),
+                            m,
+                            ox,
+                            oy,
+                            "split",
+                        )
+                    )
+
+    if m_inter >= 14 and 2 * m_inter <= contig_T.shape[0]:
+        k_si = min(coarse_cap, m_inter)
+        qx_i, sc_xi, bi_xi = _get_1d_coarse(0, m_inter, 2)
+        qy_i, sc_yi, bi_yi = _get_1d_coarse(1, m_inter, 2)
+        cb_i = cell_u16[:k_si, :]
+        np.left_shift(qx_i, np.uint16(5), out=cb_i)
+        np.bitwise_or(cb_i, qy_i, out=cb_i)
+        coarse_i = lut_f32[cb_i].sum(axis=0)
+        c_ref_i = np.argpartition(coarse_i, -n_refine)[-n_refine:]
+        xf_i = np.clip(
+            contig_T[0 : 2 * m_inter : 2, c_ref_i] * sc_xi[:, c_ref_i] + bi_xi[:, c_ref_i],
+            np.float32(0.0),
+            np.float32(31.0),
+        ).astype(np.uint16)
+        yf_i = np.clip(
+            contig_T[1 : 2 * m_inter : 2, c_ref_i] * sc_yi[:, c_ref_i] + bi_yi[:, c_ref_i],
+            np.float32(0.0),
+            np.float32(31.0),
+        ).astype(np.uint16)
+        full_i = lut_f32[(xf_i << np.uint16(5)) | yf_i].sum(axis=0) / float(m_inter)
+        t5_i = np.argpartition(full_i, -k_top)[-k_top:]
+        for i5 in t5_i.tolist():
+            loc_i = int(c_ref_i[i5])
+            top_Verify.append(
+                (
+                    float(full_i[i5]),
+                    loc_i,
+                    int(row_arr[loc_i]),
+                    m_inter,
+                    0,
+                    0,
+                    "interleaved",
+                )
+            )
 
     top_Verify.sort(key=lambda item: -item[0])
 
-    hypotheses = float(len(contig_rows) * max(1, len(layouts)) * max(1, corpus_series_count))
+    hypotheses = float(n_contig * max(1, len(layouts)) * max(1, corpus_series_count))
     penalty_bits = math.log2(max(1.0, hypotheses))
 
     verified_hits: list[VerifiedHit] = []
     seen_seed_layout: set[tuple[int, int, int, str]] = set()
 
-    for _lut_score, row_idx, m, ox, oy, lmode in top_Verify[:140]:
+    for _lut_score, loc_row, row_idx, m, ox, oy, lmode in top_Verify[:80]:
         dedup_key = (row_idx, m, ox, lmode)
         if dedup_key in seen_seed_layout:
             continue
 
+        # Zero-regeneration float32 ICP screening directly from transposed mmap
+        if lmode == "split":
+            zx_fast = contig_T[ox : ox + m, loc_row].astype(np.float64)
+            zy_fast = contig_T[oy : oy + m, loc_row].astype(np.float64)
+        else:
+            zx_fast = contig_T[0 : 2 * m : 2, loc_row].astype(np.float64)
+            zy_fast = contig_T[1 : 2 * m : 2, loc_row].astype(np.float64)
+
+        res_fast = _verify_2d_alignment(
+            u_obs, v_obs, zx_fast, zy_fast, flip_y=True, obs_stats=obs_stats
+        )
+        if res_fast is None or (res_fast["raw_bits"] - penalty_bits) < 3.5:
+            continue
+
+        # Confirm passing hit in exact float64 via native engine generator
         spec, seed = index.row_to_spec_seed(row_idx)
         need = (oy + m) if lmode == "split" else (2 * m)
         z_full = generate_stream(spec, seed, need)
@@ -330,7 +490,7 @@ def scan_raster_2d_cloud(
             rep_spec = StreamSpec(spec.engine, spec.distribution, "even")
             rep_off = 0
 
-        res = _verify_2d_alignment(u_obs, v_obs, zx, zy, flip_y=True)
+        res = _verify_2d_alignment(u_obs, v_obs, zx, zy, flip_y=True, obs_stats=obs_stats)
         if res is None:
             continue
 

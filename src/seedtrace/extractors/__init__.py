@@ -2,6 +2,7 @@
 
 from seedtrace.extractors.dispatcher import (
     extract_from_target,
+    extract_from_targets,
     extract_single_file,
     is_supported_file,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "extract_docx_tables",
     "extract_excel_file",
     "extract_from_target",
+    "extract_from_targets",
     "extract_html_or_xml_tables",
     "extract_json_file",
     "extract_latex_file",

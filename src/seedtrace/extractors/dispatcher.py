@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import os
 from pathlib import Path
 import tarfile
 import tempfile
+from typing import Callable, Sequence
 import zipfile
 
 from seedtrace.extractors.pdf_extract import extract_pdf_file
@@ -130,89 +133,152 @@ def _extract_docx_embedded_media(docx_path: Path) -> list[ExtractedSeries]:
     return out
 
 
-def _extract_archive(archive_path: Path, display_prefix: str) -> tuple[int, list[ExtractedSeries]]:
-    """Safely unpack supported members from a .zip or .tar(.gz) archive and extract series."""
-    files_count = 0
-    collected: list[ExtractedSeries] = []
+def _resolve_worker_count(workers: int | None) -> int:
+    if workers is None:
+        return 1
+    if workers <= 0:
+        return max(1, os.cpu_count() or 1)
+    return max(1, int(workers))
 
+
+def _extract_work_item(task: tuple[int, str, str | None]) -> tuple[int, list[ExtractedSeries]]:
+    idx, file_str, disp = task
+    return idx, extract_single_file(Path(file_str), display_path=disp)
+
+
+def _stage_archive_items(
+    archive_path: Path,
+    display_prefix: str,
+    stage_dir: Path,
+) -> list[tuple[Path, str]]:
+    """Unpack supported non-archive members into `stage_dir` for sequential or parallel extraction."""
+    staged: list[tuple[Path, str]] = []
+    stage_root = stage_dir.resolve()
+    name_lower = archive_path.name.lower()
+
+    if name_lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.file_size > 100 * 1024 * 1024:
+                    continue
+                rel_name = Path(info.filename).name
+                if not rel_name or rel_name.startswith("."):
+                    continue
+                dest = (stage_root / info.filename).resolve()
+                if not str(dest).startswith(str(stage_root)):
+                    continue
+                if not is_supported_file(dest) or dest.suffix.lower() in ARCHIVE_EXTS:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(zf.read(info))
+                staged.append((dest, f"{display_prefix}!/{info.filename}"))
+    elif name_lower.endswith((".tar", ".tar.gz", ".tgz")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile() or member.size > 100 * 1024 * 1024:
+                    continue
+                dest = (stage_root / member.name).resolve()
+                if not str(dest).startswith(str(stage_root)):
+                    continue
+                if not is_supported_file(dest) or dest.suffix.lower() in ARCHIVE_EXTS:
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(fobj.read())
+                staged.append((dest, f"{display_prefix}!/{member.name}"))
+
+    return staged
+
+
+def extract_from_targets(
+    targets: Sequence[str | Path],
+    workers: int = 1,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[int, list[ExtractedSeries]]:
+    """Extract numeric sequences across multiple files, archives, or directories (optionally in parallel)."""
+    roots: list[Path] = []
+    for raw_t in targets:
+        rp = Path(raw_t).expanduser().resolve()
+        if not rp.exists():
+            raise FileNotFoundError(f"Target path does not exist: {rp}")
+        roots.append(rp)
+
+    eff_workers = _resolve_worker_count(workers)
     with tempfile.TemporaryDirectory(prefix="seedtrace_arc_") as tmp_str:
-        tmp_root = Path(tmp_str).resolve()
-        name_lower = archive_path.name.lower()
+        tmp_base = Path(tmp_str).resolve()
+        work_items: list[tuple[Path, str | None]] = []
+        arc_seq = 0
 
-        if name_lower.endswith(".zip"):
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for info in zf.infolist():
-                    if info.is_dir() or info.file_size > 100 * 1024 * 1024:
+        for root in roots:
+            if root.is_file():
+                name_lower = root.name.lower()
+                if name_lower.endswith(".tar.gz") or root.suffix.lower() in ARCHIVE_EXTS:
+                    sub_dir = tmp_base / f"a{arc_seq}"
+                    arc_seq += 1
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                    for dest, disp in _stage_archive_items(root, str(root), sub_dir):
+                        work_items.append((dest, disp))
+                else:
+                    work_items.append((root, None))
+            else:
+                for item in sorted(root.rglob("*")):
+                    if any(part in SKIP_DIRS for part in item.parts):
                         continue
-                    rel_name = Path(info.filename).name
-                    if not rel_name or rel_name.startswith("."):
+                    if not item.is_file() or item.name.startswith("."):
                         continue
-                    dest = (tmp_root / info.filename).resolve()
-                    if not str(dest).startswith(str(tmp_root)):
+                    if not is_supported_file(item):
                         continue
-                    if not is_supported_file(dest) or dest.suffix.lower() in ARCHIVE_EXTS:
-                        continue
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(zf.read(info))
-                    files_count += 1
-                    collected.extend(
-                        extract_single_file(dest, display_path=f"{display_prefix}!/{info.filename}")
-                    )
-        elif name_lower.endswith((".tar", ".tar.gz", ".tgz")):
-            with tarfile.open(archive_path, "r:*") as tf:
-                for member in tf.getmembers():
-                    if not member.isfile() or member.size > 100 * 1024 * 1024:
-                        continue
-                    dest = (tmp_root / member.name).resolve()
-                    if not str(dest).startswith(str(tmp_root)):
-                        continue
-                    if not is_supported_file(dest) or dest.suffix.lower() in ARCHIVE_EXTS:
-                        continue
-                    fobj = tf.extractfile(member)
-                    if fobj is None:
-                        continue
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(fobj.read())
-                    files_count += 1
-                    collected.extend(
-                        extract_single_file(dest, display_path=f"{display_prefix}!/{member.name}")
-                    )
+                    name_lower = item.name.lower()
+                    if name_lower.endswith(".tar.gz") or item.suffix.lower() in ARCHIVE_EXTS:
+                        sub_dir = tmp_base / f"a{arc_seq}"
+                        arc_seq += 1
+                        sub_dir.mkdir(parents=True, exist_ok=True)
+                        for dest, disp in _stage_archive_items(item, str(item), sub_dir):
+                            work_items.append((dest, disp))
+                    else:
+                        work_items.append((item, None))
 
-    return files_count, collected
+        files_scanned = len(work_items)
+        if files_scanned == 0:
+            return 0, []
+
+        if eff_workers <= 1 or files_scanned <= 1:
+            all_series: list[ExtractedSeries] = []
+            for idx, (fp, disp) in enumerate(work_items, 1):
+                if progress_callback is not None:
+                    label = Path(disp).name if disp else fp.name
+                    progress_callback(idx, files_scanned, label)
+                all_series.extend(extract_single_file(fp, display_path=disp))
+            return files_scanned, all_series
+
+        ordered_batches: list[list[ExtractedSeries]] = [[] for _ in range(files_scanned)]
+        tasks = [(i, str(fp), disp) for i, (fp, disp) in enumerate(work_items)]
+        done_cnt = 0
+        with ProcessPoolExecutor(max_workers=min(eff_workers, files_scanned)) as pool:
+            fut_map = {pool.submit(_extract_work_item, t): t for t in tasks}
+            for fut in as_completed(fut_map):
+                i_done, s_batch = fut.result()
+                ordered_batches[i_done] = s_batch
+                done_cnt += 1
+                if progress_callback is not None:
+                    _, fp_s, disp_s = fut_map[fut]
+                    label = Path(disp_s).name if disp_s else Path(fp_s).name
+                    progress_callback(done_cnt, files_scanned, label)
+
+        merged: list[ExtractedSeries] = []
+        for b in ordered_batches:
+            merged.extend(b)
+        return files_scanned, merged
 
 
-def extract_from_target(target: str | Path) -> tuple[int, list[ExtractedSeries]]:
+def extract_from_target(
+    target: str | Path,
+    workers: int = 1,
+) -> tuple[int, list[ExtractedSeries]]:
     """Extract all candidate numeric sequences from a file, archive, or directory tree.
 
     Returns `(files_scanned, extracted_series_list)`.
     """
-    root = Path(target).expanduser().resolve()
-    if not root.exists():
-        raise FileNotFoundError(f"Target path does not exist: {root}")
-
-    if root.is_file():
-        name_lower = root.name.lower()
-        if name_lower.endswith(".tar.gz") or root.suffix.lower() in ARCHIVE_EXTS:
-            return _extract_archive(root, str(root))
-        return 1, extract_single_file(root)
-
-    files_scanned = 0
-    all_series: list[ExtractedSeries] = []
-    for item in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS for part in item.parts):
-            continue
-        if not item.is_file() or item.name.startswith("."):
-            continue
-        if not is_supported_file(item):
-            continue
-
-        name_lower = item.name.lower()
-        if name_lower.endswith(".tar.gz") or item.suffix.lower() in ARCHIVE_EXTS:
-            sub_cnt, sub_series = _extract_archive(item, str(item))
-            files_scanned += sub_cnt
-            all_series.extend(sub_series)
-        else:
-            files_scanned += 1
-            all_series.extend(extract_single_file(item))
-
-    return files_scanned, all_series
+    return extract_from_targets([target], workers=workers)

@@ -68,6 +68,61 @@ def compute_window_fingerprints(
     return offsets, q1, q2, keys
 
 
+def compute_window_fingerprints_2d(
+    values_2d: np.ndarray,
+    row_indices: np.ndarray,
+    denom_ratio: float = DEFAULT_DENOM_RATIO,
+    chunk_rows: int = 512,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 2D `(num_rows, length)` batch extractor returning `(keys_u32, entries_u32)`."""
+    if values_2d.ndim != 2 or values_2d.shape[0] == 0 or values_2d.shape[1] < 4:
+        return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.uint32)
+
+    n_rows = int(values_2d.shape[0])
+    w_len = int(values_2d.shape[1]) - 3
+    row_u32 = np.asarray(row_indices, dtype=np.uint32)
+    off_u32 = (np.arange(w_len, dtype=np.uint32) & np.uint32(OFFSET_MASK))[None, :]
+    key_parts: list[np.ndarray] = []
+    ent_parts: list[np.ndarray] = []
+
+    for r0 in range(0, n_rows, chunk_rows):
+        r1_idx = min(n_rows, r0 + chunk_rows)
+        arr = np.ascontiguousarray(values_2d[r0:r1_idx], dtype=np.float64)
+        r_ids = row_u32[r0:r1_idx]
+
+        v0 = arr[:, :-3]
+        v1 = arr[:, 1:-2]
+        v2 = arr[:, 2:-1]
+        v3 = arr[:, 3:]
+
+        w_max = np.maximum(np.maximum(v0, v1), np.maximum(v2, v3))
+        w_min = np.minimum(np.minimum(v0, v1), np.minimum(v2, v3))
+        spread = w_max - w_min
+        d1 = v1 - v0
+
+        valid = np.isfinite(spread) & (spread > 1e-12) & (np.abs(d1) >= denom_ratio * spread)
+        if not np.any(valid):
+            continue
+
+        safe_d1 = np.where(valid, d1, 1.0)
+        inv_d1 = 1.0 / safe_d1
+        u1 = (np.arctan((v2 - v0) * inv_d1) * _INV_PI + 0.5) * QUANT_BINS
+        u2 = (np.arctan((v3 - v0) * inv_d1) * _INV_PI + 0.5) * QUANT_BINS
+
+        q1 = np.clip(np.floor(u1).astype(np.int32), 0, QUANT_BINS - 1).astype(np.uint32)
+        q2 = np.clip(np.floor(u2).astype(np.int32), 0, QUANT_BINS - 1).astype(np.uint32)
+        keys_blk = (q1 << np.uint32(QUANT_BITS)) | q2
+        ents_blk = (r_ids[:, None] << np.uint32(OFFSET_BITS)) | off_u32
+        key_parts.append(keys_blk[valid])
+        ent_parts.append(ents_blk[valid])
+
+    if not key_parts:
+        return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.uint32)
+    if len(key_parts) == 1:
+        return key_parts[0], ent_parts[0]
+    return np.concatenate(key_parts), np.concatenate(ent_parts)
+
+
 def expand_neighborhood_keys(
     obs_offsets: np.ndarray,
     q1: np.ndarray,

@@ -10,10 +10,10 @@ Even after raw draws undergo arbitrary **affine scaling and shifting** ($y = a +
 
 ## Key Features
 
-- **11 Bit-Exact Native PRNG Engines (Zero Proprietary Software Required)**
+- **11 Bit-Exact C-Vectorized PRNG Engines (Zero Proprietary Software Required)**
   - `numpy_mt19937`: Legacy `np.random.seed(...)` / `RandomState` (Marsaglia polar standard normal & 53-bit uniform)
   - `numpy_pcg64`: Modern `np.random.default_rng(...)` / `PCG64` (Ziggurat normal & uniform)
-  - `py_random`: Python standard library `random.Random(...)` (`random()`, stateful Box–Muller `gauss()`, and Kinderman–Monahan `normalvariate()`)
+  - `py_random`: Python standard library `random.Random(...)` (`random()`, stateful Box–Muller `gauss()`, and Kinderman–Monahan `normalvariate()`, C-vectorized via direct `MT19937` state injection)
   - `r_mt19937`: Bit-exact replication of R `set.seed(...)` (`Mersenne-Twister` with Ripley 50-step LCG warm-up and `snorm.c` 2-draw inversion `rnorm`, **without R installed**)
   - `matlab_mt19937`: Bit-exact replication of MATLAB `rng(seed, 'twister')` **256-layer Ziggurat `randn`** (including wedge & exponential tail rejection), 53-bit `rand`, and `norminv` (including `seed=0 -> 5489` mapping, **without MATLAB/Octave installed**)
   - `stata_mt64`: Stata 14+ 64-bit Mersenne Twister (`mt19937-64` `runiform()` & `invnormal()`, including launch seed `123456789`)
@@ -24,9 +24,11 @@ Even after raw draws undergo arbitrary **affine scaling and shifting** ($y = a +
   - `minstd_lcg`: Park–Miller `16807` minimal standard LCG
   - Native 2D interleaved sub-stream indexing (`contiguous`, `even`, `odd`) to detect and pair X/Y coordinates drawn row-wise via `randn(N, 2)`.
 
-- **Memory-Mapped Contiguous CSR Fingerprint Index**
-  - Computes shift-, scale-, and sign-invariant 4-point cross-difference ratios $r_1 = \frac{y_2 - y_0}{y_1 - y_0}$ and $r_2 = \frac{y_3 - y_0}{y_1 - y_0}$, mapped via $\arctan(r)/\pi + 0.5$ into 24-bit hash buckets.
-  - Uses memory-mapped (`mmap`) horizontal contiguous CSR strip-slicing + Diagonal Hough Voting, supporting adaptive wide-radius probing for subtle quantized micro-ripples (e.g., `0.001 pt` PDF vector curve tails) and robust bridging across clipped bounds or isolated edited outliers (with exact combinatorial subset penalty $\log_2 \binom{N}{K}$).
+- **Slim v2 Memory-Mapped CSR Index & Shared-`mmap` Multi-Core Pipeline**
+  - Computes shift-, scale-, and sign-invariant 4-point cross-difference ratios $r_1 = \frac{y_2 - y_0}{y_1 - y_0}$ and $r_2 = \frac{y_3 - y_0}{y_1 - y_0}$, mapped via $\arctan(r)/\pi + 0.5$ into 24-bit CSR hash buckets.
+  - **Zero-Redundancy v2 Layout**: Eliminates duplicate `even`/`odd` full-stream storage and persists a transposed C-contiguous prefix matrix (`prefix_T.f32.npy`) alongside prebuilt 18-bit second-difference (`diff2`) CSR tables—enabling `< 1 ms` cold `mmap` startup, zero-copy BLAS `SGEMM` correlation screening, and a compact `1.46 GiB` footprint for `292M` fingerprints.
+  - **Parallel 64-Partition Radix Builder & Multi-Core Batch Scanning**: Builds large indexes across CPU cores via 2D batched fingerprint extraction and 64-partition in-place `uint64` radix merging (`seedtrace index -w 0`), and scans multi-file corpora or `.zip` bundles in parallel (`seedtrace scan -w 0`) with OS-level shared read-only `mmap` pages (zero per-worker RAM duplication and identical corpus-wide FWER accounting).
+  - Supports adaptive wide-radius probing for subtle quantized micro-ripples (e.g., `0.001 pt` PDF vector curve tails) and robust bridging across clipped bounds or isolated edited outliers (with exact combinatorial subset penalty $\log_2 \binom{N}{K}$).
 
 - **Six Verification Passes with Rigorous FWER Control**
   1. `exact_ordered`: 4-point affine-invariant ratio lookup (with adaptive wide-radius quantized ripple escalation) + float64 OLS fit + bidirectional block growth and outlier/clipping bridging.
@@ -40,8 +42,8 @@ Even after raw draws undergo arbitrary **affine scaling and shifting** ($y = a +
 - **Multi-Modal Format Extractors**
   - **Tables & Documents**: `.csv`, `.tsv`, `.txt`, `.xlsx`/`.xlsm` (auto-splits stacked sub-tables by blank rows or mid-column string headers and strips trailing `average`/`SD`/`mean` summary rows), `.json`, `.html`/`.xml`/`.nxml`, `.md`, `.docx` (extracts both Word text tables and embedded `word/media/` figures), and LaTeX `.tex` (`tabular` and `pgfplots` coordinates, splitting `mean ± error` cells).
   - **Statistical & Scientific Binaries**: Stata `.dta`, SPSS `.sav`/`.zsav`/`.por`, SAS `.sas7bdat`/`.xpt`, R `.rds`/`.rda`/`.RData`, MATLAB `.mat` (both v4/v5 and v7.3 HDF5), and NumPy `.npy`/`.npz`.
-  - **Vector Graphics**: `.svg` (full 2D CTM transform stack, `<use>` marker stamps, `<circle>`, `<rect>`, `<path>`, `<polyline>`) and `.pdf` (pure-Python ISO 32000-1 CTM content-stream interpreter + bordered/three-line PDF text tables + automatic fallback to embedded PDF raster figures).
-  - **Raster Scatter Images**: `.png`, `.jpg`/`.jpeg`, `.webp`, `.bmp`, `.tif`/`.tiff` (alpha-blending-invariant hue-angle decomposition, morphological axis/grid removal, OCR-free text baseline rejection, and sub-pixel Gaussian peak detection for overlapping `'x'`, `'+'`, and filled markers).
+  - **Vector Graphics**: `.svg` (full 2D CTM transform stack, `<use>` marker stamps, `<circle>`, `<rect>`, `<path>`, `<polyline>`) and `.pdf` (pure-Python ISO 32000-1 CTM content-stream interpreter + on-demand per-page `pdfplumber` bordered/three-line table extraction + PDF `/Image` XObject header filtering and direct `libjpeg` 1/4 DCT decoding for embedded raster figures).
+  - **Raster Scatter Images**: `.png`, `.jpg`/`.jpeg`, `.webp`, `.bmp`, `.tif`/`.tiff` (`< 0.2 ms` light-canvas purity fast-screen to skip photographs/microscopy panels, alpha-blending-invariant hue-angle decomposition, morphological axis/grid removal, `O(N log N)` OCR-free text baseline rejection, and sub-pixel Gaussian peak detection for overlapping `'x'`, `'+'`, and filled markers).
   - **Archives**: Recursive directory scanning plus `.zip`, `.tar`, and `.tar.gz`/`.tgz` archives.
 
 ---
@@ -70,6 +72,9 @@ seedtrace scan paper.pdf source_data.xlsx supp_info.docx
 
 # Or export a complete audit bundle (report.md, report.json, hits.csv, and Python/R/MATLAB replay scripts)
 seedtrace scan ./paper_files --out-dir ./audit_report
+
+# Use multi-core shared-mmap workers for large folders, .zip supplementary bundles, or multi-hundred-series PDFs (0 = all CPU cores)
+seedtrace scan ./corpus_folder --workers 0 --out-dir ./corpus_audit
 ```
 
 ### 2. Inspect & Export Standalone Reproduction Scripts
@@ -86,15 +91,23 @@ seedtrace replay --hit 0 --lang r --out replay_hit0.R
 seedtrace replay --hit 0 --lang matlab --out replay_hit0.m
 ```
 
-### 3. Optional: Customize the Fingerprint Index or Run Built-in Demo
+### 3. Optional: Index Presets & Built-in Demo
+
+| Preset | Seed Coverage (Dense + Landmarks) | Draws / Row | Indexed Rows (`39` Specs) | 4-Point Fingerprints | Disk Footprint (v2) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `quick` | `0..199` + landmarks (`346` seeds) | `1,024` | `13,494` | `~11.8M` | `~0.15 GiB` |
+| `standard` *(default)* | `0..1999` + landmarks (`2,129` seeds) | `4,096` | `83,031` | `~292.0M` | `~1.46 GiB` |
+| `full` | `0..4999` + landmarks (`5,078` seeds) | `4,096` | `198,042` | `~696.1M` | `~3.40 GiB` |
+
+> Landmark seeds automatically include common textbook, competition, calendar-year, mathematical-constant ($\pi, e, \varphi, \sqrt{2}$), and software-startup seeds (`5489`, `123456789`, `2000000`, `0x50000`, `1337`, `3407`, `20200101`–`20260101`, etc.).
 
 ```bash
 # Try the built-in synthetic demo suite (CSV, Excel, 2D SVG scatter, PDF vector plot, and negative control)
 seedtrace demo ./demo_samples
 seedtrace scan ./demo_samples --preset quick
 
-# Pre-build or customize the local index (quick | standard | full)
-seedtrace index --preset full
+# Pre-build or customize the local index in parallel across CPU cores (quick | standard | full)
+seedtrace index --preset standard --workers 0
 seedtrace index --info
 ```
 
@@ -107,7 +120,8 @@ seedtrace index --info
 ```python
 from seedtrace import build_fingerprint_index, scan_path, generate_replay_script
 
-result = scan_path("./demo_samples", auto_build_preset="quick", min_net_bits=10.0)
+# workers=0 enables parallel extraction and shared-mmap multi-core series matching
+result = scan_path("./demo_samples", auto_build_preset="quick", min_net_bits=10.0, workers=0)
 
 for hit in result.hits:
     print(
